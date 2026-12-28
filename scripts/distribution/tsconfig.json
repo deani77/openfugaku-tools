@@ -1,5 +1,0 @@
-{
-  "extends": "../ci/tsconfig.json",
-  "compilerOptions": { "allowJs": false },
-  "include": ["*.ts"]
-}

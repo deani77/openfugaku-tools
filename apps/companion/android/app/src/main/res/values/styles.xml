@@ -1,6 +1,0 @@
-<resources>
-    <style name="Studio" parent="android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">@android:color/black</item>
-        <item name="android:fontFamily">sans</item>
-    </style>
-</resources>
