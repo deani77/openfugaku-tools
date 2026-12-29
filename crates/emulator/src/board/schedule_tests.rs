@@ -807,3 +807,44 @@ fn pc_witnesses_accept_the_total_bound_and_refuse_one_more() {
     board.watch_pcs(&addresses, WatchEntries::First).unwrap();
     assert!(board.watch_pcs(&[0x8_0000], WatchEntries::First).is_err());
 }
+
+#[test]
+fn run_limits_match_the_timeline_at_fractional_and_saturating_caps() {
+    use fujimod_perf::EngineEndReason::{DeviceDeadline, OtherExit, QuantumOrInstructionBudget};
+
+    for (num, den) in [(1, 1), (5, 3), (1 << 32, 1)] {
+        let ratio = Ratio::new(num, den).unwrap();
+        for start in [0, u64::MAX - 10] {
+            for at in [None, Some(start + 6), Some(u64::MAX)] {
+                let mut t = Timeline::new_at(ratio, 2, start).unwrap();
+                t.advance_processor(0, 4, |_| true).unwrap();
+                if let Some(at) = at {
+                    t.schedule(Target::DeviceDeadline(0), at, 0).unwrap();
+                }
+                for core in 0..2 {
+                    let lag = t.lags()[core];
+                    for until in [None, Some(start + 5), at, Some(u64::MAX)] {
+                        for limit in [1, 2, 6, 64, u64::MAX] {
+                            let (reason, room) = engine_run_limits(&t, limit, until, lag).unwrap();
+                            assert_eq!(room, t.processor_budget(core, limit, until).unwrap());
+                            if num == 1 && start == 0 && at == Some(6) && limit == 2 + lag {
+                                // Events win ties with both other caps.
+                                assert_eq!(
+                                    reason,
+                                    if until == Some(5) {
+                                        OtherExit
+                                    } else {
+                                        DeviceDeadline
+                                    }
+                                );
+                            }
+                            if at.is_none() && until.is_none() && limit < u64::MAX {
+                                assert_eq!(reason, QuantumOrInstructionBudget);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

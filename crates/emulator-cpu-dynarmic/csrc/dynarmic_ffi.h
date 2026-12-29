@@ -20,6 +20,7 @@ typedef enum DynarmicExitReason {
     DYNARMIC_EXIT_REASON_ERROR = 9,
     DYNARMIC_EXIT_REASON_REPLAY = 10,
     DYNARMIC_EXIT_REASON_INTERRUPT_RECHECK = 11,
+    DYNARMIC_EXIT_REASON_UNPREDICTABLE = 12,
 } DynarmicExitReason;
 
 typedef enum ThumbBatchInstruction {
@@ -42,6 +43,9 @@ typedef struct DynarmicCallbacks {
     void* inline_read32;
     uint32_t (*batch_instruction)(uint32_t);
     ThumbBatchInstruction (*thumb_batch_instruction)(void*, uint32_t);
+    /* Thumb on an ARMv7-A core: 0 step, 1 plain, 2 single access, 3 multiple
+       transfer with its ARM encoding in the high half. */
+    uint64_t (*a32_thumb_batch_instruction)(uint32_t);
     bool (*is_counted_loop)(uint32_t, uint32_t, uint32_t, uint32_t);
     bool (*guard_transfer)(void*, uint32_t, uint32_t);
     void (*guard_thumb_transfer)(void*, uint32_t, uint32_t);
@@ -56,6 +60,7 @@ typedef struct DynarmicCallbacks {
     uint64_t (*read)(void*, uint32_t, uint32_t);
     uint32_t (*timed_read32)(void*, uint32_t, uint64_t);
     void (*write)(void*, uint32_t, uint32_t, uint64_t);
+    bool (*write_exclusive)(void*, uint32_t, uint32_t, uint64_t, uint64_t, bool* handled);
     /* A direct store that completed while the store guard was raised. */
     void (*observe_write)(void*, uint32_t, uint32_t);
 } DynarmicCallbacks;
@@ -73,10 +78,18 @@ typedef struct DynarmicMemoryControl {
 
 typedef struct DynarmicInstance DynarmicInstance;
 
-DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile);
+// Zero leaves the JIT's default code cache size in place.
+DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile,
+                                 size_t code_cache_bytes);
+size_t dynarmic_code_cache_bytes(const DynarmicInstance* inst);
+uint64_t dynarmic_block_translations(const DynarmicInstance* inst);
 void dynarmic_destroy(DynarmicInstance* inst);
 
 void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value);
+// Cut the A32 blocks run from now on after one instruction each, so that a
+// block fits whatever budget is left. Such blocks are translated and cached
+// apart from ordinary ones. `value` above must stay below 16.
+void dynarmic_set_single_blocks(DynarmicInstance* inst, bool enabled);
 void dynarmic_set_native_loop_acceleration(DynarmicInstance* inst, bool enabled);
 void dynarmic_enable_thumb_access_fusion(DynarmicInstance* inst);
 void dynarmic_observe_stores(DynarmicInstance* inst, bool enabled);
@@ -100,6 +113,7 @@ void dynarmic_fastmem_unmap(DynarmicInstance* inst, uint32_t guest_vaddr, size_t
 DynarmicExitReason dynarmic_run(DynarmicInstance* inst, uint64_t budget, uint64_t* executed);
 DynarmicExitReason dynarmic_step(DynarmicInstance* inst, uint64_t* executed);
 void dynarmic_abort_access(DynarmicInstance* inst);
+bool dynarmic_take_control_change(DynarmicInstance* inst);
 void dynarmic_memory_control(DynarmicInstance* inst, DynarmicMemoryControl* control);
 void dynarmic_stop(DynarmicInstance* inst);
 
@@ -107,6 +121,13 @@ void dynarmic_set_watched_pcs(DynarmicInstance* inst, const uint32_t* pcs, size_
 void dynarmic_clear_cache(DynarmicInstance* inst);
 void dynarmic_invalidate_cache(DynarmicInstance* inst, uint32_t vaddr, size_t length);
 
+typedef struct {
+    uint32_t pc;
+    uint32_t cpsr;
+} DynarmicReplayState;
+
+DynarmicReplayState dynarmic_replay_state(DynarmicInstance* inst);
+void dynarmic_finish_load(DynarmicInstance* inst, uint32_t reg, uint32_t value, uint32_t next);
 uint32_t dynarmic_get_reg(DynarmicInstance* inst, uint32_t reg);
 void dynarmic_set_reg(DynarmicInstance* inst, uint32_t reg, uint32_t val);
 uint32_t dynarmic_get_s(DynarmicInstance* inst, uint32_t reg);
@@ -123,6 +144,7 @@ void dynarmic_set_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint
 uint32_t dynarmic_get_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2);
 uint32_t dynarmic_get_cpacr_guest_view(DynarmicInstance* inst);
 void dynarmic_set_cache_ids(DynarmicInstance* inst, uint32_t l1d, uint32_t l1i, uint32_t l2);
+void dynarmic_set_owner_exclusives(DynarmicInstance* inst, bool enabled);
 void dynarmic_set_check_cycle_budget(DynarmicInstance* inst, bool enabled);
 
 #ifdef __cplusplus

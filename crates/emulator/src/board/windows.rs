@@ -799,9 +799,16 @@ impl Board {
                     if completed[core]
                         && runs[core].is_none()
                         && is_window_aprofile(self.cpus[core].model())
-                        && self.wake_window_sleeper(core)?
                     {
-                        completed[core] = false;
+                        match self.wake_window_sleeper(core) {
+                            Ok(woke) => completed[core] = !woke,
+                            Err(error) => {
+                                // Drain outstanding runs and recover any lent
+                                // M-profile controllers before returning.
+                                failure = Some(error);
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1746,10 +1753,23 @@ mod tests {
     /// One Cortex-M4 on Dynarmic in fixed windows, with its vector table at 0.
     #[cfg(feature = "dynarmic")]
     fn mprofile_window_board(bus: Bus) -> Board {
-        use factory::{Graph, MemoryMap, Options, Peripheral, Processor, Ram};
+        mprofile_graph()
+            .build(
+                factory::Options::new(RunEngine::Unicorn)
+                    .with_parallel_windows(100)
+                    .unwrap(),
+                bus,
+                None,
+            )
+            .unwrap()
+    }
+
+    #[cfg(feature = "dynarmic")]
+    fn mprofile_graph() -> factory::Graph {
+        use factory::{MemoryMap, Peripheral, Processor, Ram};
         use fujimod_catalog_configuration::RunCpuBackend;
 
-        Graph {
+        factory::Graph {
             processors: vec![Processor {
                 model: Model::CortexM4,
                 cpu_backend: RunCpuBackend::Dynarmic,
@@ -1784,14 +1804,107 @@ mod tests {
             decoders: vec![],
             instructions_per_tick: fujimod_emulator_cpu::timeline::Ratio::new(1, 1).unwrap(),
         }
-        .build(
-            Options::new(RunEngine::Unicorn)
+    }
+
+    #[cfg(feature = "dynarmic")]
+    fn mprofile_with_a7(options: factory::Options) -> Board {
+        use fujimod_catalog_configuration::RunCpuBackend;
+        let mut graph = mprofile_graph();
+        graph.processors.push(factory::Processor {
+            model: Model::CortexA7,
+            cpu_backend: RunCpuBackend::Dynarmic,
+            registers: vec![(Register::Pc, 0x1000)],
+            released: true,
+            parked_until_sgi: false,
+            mprofile: None,
+            rprofile: None,
+        });
+        graph.mappings.push(factory::MemoryMap {
+            core: 1,
+            address: 0,
+            physical: 0,
+            size: 0x4000,
+            permissions: 7,
+        });
+        let board = graph
+            .build(options, Bus::new(bus::Mode::Strict), None)
+            .unwrap();
+        board
+            .write_physical(0, &[0, 0x20, 0, 0, 1, 1, 0, 0])
+            .unwrap();
+        board
+            .write_physical(0x100, &0xe7feu16.to_le_bytes())
+            .unwrap(); // b .
+        board
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn a_write_watch_between_exact_runs_observes_the_first_a7_store() {
+        let mut board = mprofile_with_a7(factory::Options::new(RunEngine::Unicorn));
+        assert_eq!(board.execution_policy(), ExecutionPolicy::Exact);
+        board
+            .configure_armv7a(
+                1,
+                armv7a::Config {
+                    mpidr: 0x8000_0001,
+                    configuration_base: 0xffff_0000,
+                    cycles_per_tick: 1,
+                    cache_sizes: None,
+                },
+            )
+            .unwrap();
+        // mov r0,#42; mov r1,#0x3000; str r0,[r1]; b .
+        let code = [0xe3a0_002au32, 0xe3a0_1a03, 0xe581_0000, 0xeaff_fffe];
+        board
+            .write_physical(0x1000, &code.map(u32::to_le_bytes).concat())
+            .unwrap();
+        board.run_for_instructions(4, 2).unwrap();
+        assert_eq!(board.store_hook_spin[1], Some(false));
+        assert_eq!(board.store_hooks_on_demand[1], Some(None));
+        board.watch_writes(&[(0x3000, 4)]).unwrap();
+        board.run_for_instructions(4, 2).unwrap();
+        let (notes, dropped) = board.take_write_notes();
+        assert_eq!((notes.len(), dropped), (1, 0));
+        let note = &notes[0];
+        assert_eq!(note.source, write_watch::WriteSource::Core(1));
+        assert_eq!((note.pc, note.address), (Some(0x1008), 0x3000));
+        assert_eq!(note.value, 42u32.to_le_bytes());
+    }
+
+    #[cfg(feature = "dynarmic")]
+    #[test]
+    fn a_sleeper_pin_error_returns_the_lent_mprofile_controller() {
+        let mut board = mprofile_with_a7(
+            factory::Options::new(RunEngine::Unicorn)
                 .with_parallel_windows(100)
                 .unwrap(),
-            bus,
-            None,
-        )
-        .unwrap()
+        );
+        board
+            .set_execution_policy(ExecutionPolicy::Interactive)
+            .unwrap();
+        // The M4 starts first. Asking a one-output GIC for the sleeping
+        // A7's pins then fails while the M4 still has a run token.
+        {
+            let mut s = board.state.borrow_mut();
+            s.waiting[1] = true;
+            s.interrupts = Some(InterruptMap {
+                gic: Box::new(fujimod_emulator_ip_arm::gicv2::Gic::new(1, 64)),
+                cores: 1,
+                registers: interrupts::InterruptRegisters::GicV2 {
+                    distributor: 0x10000,
+                    cpu_interface: 0x18000,
+                },
+            });
+        }
+        let error = board
+            .run_fixed_window(100, 100, NonZeroU64::MIN, false)
+            .unwrap_err();
+        assert!(
+            error.contains("GICv2 output targets absent processor"),
+            "{error}"
+        );
+        assert!(board.state.borrow().mprofile[0].is_some());
     }
 
     #[cfg(feature = "dynarmic")]

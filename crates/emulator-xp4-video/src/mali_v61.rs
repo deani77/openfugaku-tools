@@ -1407,6 +1407,59 @@ mod tests {
     }
 
     #[test]
+    fn kept_deadlines_follow_passes_and_pictures_across_dma_changes() {
+        let mut h = host();
+        let mut v = MaliV61::new(Options {
+            decode: true,
+            picture_ticks: 25,
+            ..options()
+        })
+        .unwrap();
+        open(&mut v, &mut h);
+        let mut kept = v.next_deadline(0);
+        let mut fired = Vec::new();
+        for now in 0..60 {
+            h.now = now;
+            match now {
+                2 | 16 | 32 => {
+                    wr(&mut v, &mut h, SESSIONS + DOORBELL, 1);
+                    kept = v.next_deadline(now);
+                }
+                5 => {
+                    // Fill the queues after ringing. The engine reads them at the pass.
+                    post(&mut h, 0, JOB, &[4, 0]);
+                    post(&mut h, 0, OUTPUT_FLUSH, &[]);
+                    post(
+                        &mut h,
+                        2,
+                        STREAM,
+                        &[0, 0, 0, 0, END_OF_STREAM, 0, 0, 0, 0, 0],
+                    );
+                    post(&mut h, 4, FRAME, &[0; 0x48 / 4]);
+                }
+                14 | 39 => {
+                    wr(&mut v, &mut h, SESSIONS + IRQ_ACK, 0);
+                    kept = v.next_deadline(now);
+                }
+                20 => post(&mut h, 0, SET_OPTION, &[1, 0x10]),
+                _ => {}
+            }
+            assert_eq!(kept, v.next_deadline(now), "at {now}");
+            if kept == Some(now) {
+                fired.push(now);
+                let mut cx = Cx::new(&mut h, 0, 0, 0);
+                v.advance(&mut cx);
+                assert_eq!(cx.refusal(), None);
+                kept = v.next_deadline(now);
+            }
+        }
+        // The picture at 37 outlasts the pass at 26 and precedes the one at 42.
+        assert_eq!(fired, [12, 26, 37, 42]);
+        assert_eq!(v.state.decoded, 1);
+        assert_eq!(kept, None);
+    }
+
+    #[test]
     fn job_and_options_are_answered_after_the_doorbell_and_the_line_is_acknowledged() {
         let mut h = host();
         let mut v = MaliV61::new(options()).unwrap();

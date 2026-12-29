@@ -91,6 +91,8 @@ pub(super) struct RegisterLoops {
     accelerate: bool,
     /// Where each processor's last two turns began.
     starts: Vec<[u64; 2]>,
+    /// Number of pairs outside NEAR, including sleeping processors.
+    distant: usize,
     /// Turns to let pass before the next proof, and the wait after the next
     /// refusal.
     wait: u32,
@@ -106,6 +108,7 @@ impl RegisterLoops {
             enabled: true,
             accelerate: true,
             starts: vec![[0, u64::MAX]; cores],
+            distant: cores,
             wait: 0,
             backoff: 0,
             counters: vec![BTreeMap::new(); cores],
@@ -316,19 +319,26 @@ impl Board {
     }
     /// After a processor's turn that began at `start`: hold every runnable
     /// processor if each stands in a proven register loop.
+    #[inline]
     pub(super) fn register_loop_hold(
         &self,
+        s: &mut State,
         core: usize,
         start: u64,
         ran_budget: bool,
+        plain_a7: bool,
     ) -> Result<(), String> {
-        if self.cpus[core].model() != Model::CortexA7 {
+        // This is the only change to starts, including on refused turns.
+        // Maintain the old proximity filter, never a prediction of a proof.
+        let loops = &mut s.register_loops;
+        let [before, last] = loops.starts[core];
+        loops.starts[core] = [last, start];
+        let far = last.abs_diff(start) > NEAR;
+        loops.distant -= usize::from(before.abs_diff(last) > NEAR);
+        loops.distant += usize::from(far);
+        if plain_a7 && far && s.released[core] && !s.waiting[core] {
             return Ok(());
         }
-        let mut s = self.state.borrow_mut();
-        let s = &mut *s;
-        let starts = &mut s.register_loops.starts[core];
-        *starts = [starts[1], start];
         if !s.register_loops.enabled
             || !s.register_loops.accelerate
             || s.register_loops.holding
@@ -347,23 +357,35 @@ impl Board {
         }
         let runnable = |s: &State, c: usize| s.released[c] && !s.waiting[c];
         let cores = self.cpus.len();
-        // Most turns end in other code; this costs no register read.
-        let may_loop = (0..cores).filter(|&c| runnable(s, c)).all(|c| {
-            let [before, last] = s.register_loops.starts[c];
-            before.abs_diff(last) <= NEAR
-                && self.cpus[c].model() == Model::CortexA7
-                && s.entry_points[c].is_empty()
-        });
-        if !may_loop {
+        // When every core qualifies so does every runnable subset. If
+        // one fails it may be asleep, so use the original runnable test
+        // before consuming backoff. Wakes require no cache maintenance.
+        let all_near = plain_a7 && s.register_loops.distant == 0;
+        let may_loop = || {
+            (0..cores).filter(|&c| runnable(s, c)).all(|c| {
+                let [before, last] = s.register_loops.starts[c];
+                before.abs_diff(last) <= NEAR
+                    && self.cpus[c].model() == Model::CortexA7
+                    && s.entry_points[c].is_empty()
+            })
+        };
+        debug_assert!(!all_near || may_loop());
+        if !all_near && !may_loop() {
             return Ok(());
         }
         if s.register_loops.wait != 0 {
             s.register_loops.wait -= 1;
             return Ok(());
         }
+        self.prove_register_loops(s)
+    }
+
+    #[inline(never)]
+    fn prove_register_loops(&self, s: &mut State) -> Result<(), String> {
+        let cores = self.cpus.len();
         let mut held = Vec::with_capacity(cores);
         for c in 0..cores {
-            if !runnable(s, c) {
+            if !s.released[c] || s.waiting[c] {
                 continue;
             }
             s.register_loops.count(c, "loop_register_proofs", 1);

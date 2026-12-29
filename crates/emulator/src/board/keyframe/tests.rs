@@ -5,6 +5,8 @@ use fujimod_emulator_cpu::{Model, arm};
 use fujimod_emulator_devices::{Cx, Device, checkpoint::Checkpoint};
 use serde::{Deserialize, Serialize};
 
+mod a7;
+
 // Engine rebinding, adapted from justjake/fujimod#1147 (635e404bc5).
 #[test]
 fn a_portable_keyframe_rebinds_processor_states_and_monitors_to_a_receiver() {

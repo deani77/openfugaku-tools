@@ -28,6 +28,16 @@ impl Config {
         })
     }
 }
+/// Step past the four-byte instruction at `pc` that the board answered or
+/// skipped. A host write of the PC is an interworking branch, so bit 0 names
+/// the state the core is in: a Thumb coprocessor instruction stays in Thumb.
+pub(super) fn retire(cpu: &dyn Cpu, pc: u64, cpsr: u32) -> Result<(), String> {
+    set(
+        cpu,
+        Register::Pc,
+        pc.wrapping_add(4) | u64::from(cpsr >> 5 & 1),
+    )
+}
 pub enum Entry {
     Execute,
     Completed,
@@ -118,7 +128,7 @@ impl Profile {
             match fujimod_emulator_cpu::armv7a::execute_exclusive(cpu, word, cpsr, owner, monitors)?
             {
                 fujimod_emulator_cpu::armv7a::ExclusiveExecution::Completed => {
-                    set(cpu, Register::Pc, pc.wrapping_add(4))?;
+                    retire(cpu, pc, cpsr)?;
                 }
                 fujimod_emulator_cpu::armv7a::ExclusiveExecution::DataAbort(fault) => {
                     fujimod_emulator_cpu::armv7a::abort::enter_reported(
@@ -170,7 +180,7 @@ impl Profile {
                         _ => return Err("ARMv7-A PMU operation is unsupported".into()),
                     }
                 }
-                set(cpu, Register::Pc, pc.wrapping_add(4))?;
+                retire(cpu, pc, cpsr)?;
                 cpu.stop()?;
                 return Ok(Entry::Completed);
             }
@@ -204,7 +214,7 @@ impl Profile {
                 _ => return Ok(Entry::Execute),
             }
         };
-        set(cpu, Register::Pc, pc.wrapping_add(4))?;
+        retire(cpu, pc, cpsr)?;
         cpu.stop()?;
         Ok(entry)
     }
@@ -340,6 +350,97 @@ mod tests {
     use fujimod_catalog_configuration::RunEngine;
     use fujimod_emulator_cpu::ExecutionPolicy;
     use serde_json::json;
+
+    #[cfg(all(
+        feature = "dynarmic",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn clearing_the_translated_code_store_preserves_a7_execution() {
+        use fujimod_emulator_cpu::code::TranslatedCodeMegabytes;
+
+        // A long sequence of loads and adds, then BX r3 back to its start.
+        // No writes, invalidations or changes of translation context. Each
+        // core accumulates a different value from its own word in shared RAM.
+        const LAP: u64 = 262144;
+        const PREFIX: u64 = 16384;
+        let mut code = [0xe5912000u32.to_le_bytes(), 0xe0800002u32.to_le_bytes()]
+            .concat()
+            .repeat((LAP / 2 - 1) as usize);
+        code.extend(0xe2800001u32.to_le_bytes()); // ADD r0, r0, #1
+        code.extend(0xe12fff13u32.to_le_bytes()); // BX r3
+        let run = |size: Option<TranslatedCodeMegabytes>| {
+            let graph: factory::Graph = serde_json::from_value(json!({
+                "processors": (0..4).map(|core| json!({
+                    "model":"cortex-a7", "cpu_backend":"dynarmic", "released":true,
+                    "mprofile":null, "rprofile":null,
+                    "registers":[["Pc",4096],["Pstate",0xd3],[{"Arm32":{"R":1}},core*4],[{"Arm32":{"R":3}},4096]]
+                })).collect::<Vec<_>>(),
+                "ram":[{"base":0,"size":0x200000}],
+                "mappings":(0..4).map(|core|json!({"core":core,"address":0,"physical":0,"size":0x200000,"permissions":7})).collect::<Vec<_>>(),
+                "dma_mappings":[{"address":0,"physical":0,"size":0x200000,"permissions":3}],
+                "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+            })).unwrap();
+            let mut options = factory::Options::new(RunEngine::Unicorn);
+            if let Some(size) = size {
+                options = options.with_translated_code_megabytes(size);
+            }
+            let mut board = graph.build(options, Bus::new(Mode::Strict), None).unwrap();
+            board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            for core in 0..4 {
+                board
+                    .configure_armv7a(
+                        core,
+                        Config {
+                            mpidr: 0x80000000 | core as u32,
+                            configuration_base: 0xffff0000,
+                            cycles_per_tick: 1,
+                            cache_sizes: None,
+                        },
+                    )
+                    .unwrap();
+                board
+                    .write_physical(core as u64 * 4, &(core as u32 + 1).to_le_bytes())
+                    .unwrap();
+                let counters = board.cpu(core).unwrap().exit_counters().unwrap();
+                assert_eq!(
+                    counters["translated_code_bytes"],
+                    size.map_or(128 << 20, TranslatedCodeMegabytes::bytes) as u64
+                );
+            }
+            board.write_physical(4096, &code).unwrap();
+            board.run_for_instructions(LAP * 4, 4096).unwrap();
+            assert_eq!(board.instruction_counts(), [LAP; 4]);
+            let before = board.exit_counters();
+            board.run_for_instructions(PREFIX * 4, 4096).unwrap();
+            let mut registers = Vec::new();
+            for (core, counters) in before.into_iter().enumerate() {
+                // The prefix was already translated. Only a capacity clear
+                // can force its translation again on this second visit.
+                let after = board.cpu(core).unwrap().exit_counters().unwrap();
+                let repeated =
+                    after["block_translations"] - counters.unwrap()["block_translations"];
+                assert_eq!(
+                    repeated > 0,
+                    size.is_some(),
+                    "core {core}: {repeated} new translations"
+                );
+                for reg in arm::CORE.into_iter().chain([Register::Pstate]) {
+                    registers.push(board.read_register(core, reg).unwrap());
+                }
+                assert_eq!(
+                    board.read_register(core, arm::CORE[0]).unwrap(),
+                    ((LAP + PREFIX) / 2 - 1) * (core as u64 + 1) + 1
+                );
+            }
+            (registers, board.instruction_counts(), board.now())
+        };
+        assert_eq!(
+            run(Some(TranslatedCodeMegabytes::new(8).unwrap())),
+            run(None)
+        );
+    }
 
     #[test]
     fn relocated_a7_code_observes_each_core_identity_cache_ids_and_guest_time_then_waits() {
@@ -626,12 +727,85 @@ mod tests {
     }
     #[cfg(all(
         feature = "dynarmic",
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "linux", target_os = "macos")
     ))]
     #[test]
     fn a_dynarmic_cortex_a7_resets_to_the_same_cpsr() {
         assert_eq!(reset_cpsr("dynarmic"), reset_cpsr("unicorn"));
+    }
+    #[test]
+    fn an_unallocated_unconditional_word_stops_the_board_on_it() {
+        check_unconditional("unicorn");
+    }
+    #[cfg(all(
+        feature = "dynarmic",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    #[test]
+    fn an_unallocated_unconditional_word_stops_a_dynarmic_board_on_it() {
+        check_unconditional("dynarmic");
+    }
+    fn check_unconditional(backend: &str) {
+        // PLD [r2]; CPSID i; MOVS r0,#1; MOVEQ r1,#0 (failed); then a word
+        // the unconditional instruction space does not allocate.
+        let words: [u32; 6] = [
+            0xf5d2f000, 0xf10c0080, 0xe3b00001, 0x03a01000, 0xf0000000, 0xeafffffe,
+        ];
+        // In one run, and one instruction at a time.
+        for runs in [vec![5], vec![1; 5]] {
+            let graph: factory::Graph = serde_json::from_value(json!({
+                "processors":[{
+                    "model":"cortex-a7", "cpu_backend":backend, "released":true,
+                    "mprofile":null, "rprofile":null,
+                    "registers":[["Pc",0x1000],["Pstate",0x53],[{"Arm32":{"R":1}},0x5a],[{"Arm32":{"R":2}},0x3000]]
+                }],
+                "ram":[{"base":0,"size":0x4000}],
+                "mappings":[{"core":0,"address":0,"physical":0,"size":0x4000,"permissions":7}],
+                "dma_mappings":[{"address":0,"physical":0,"size":0x4000,"permissions":3}],
+                "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+            }))
+            .unwrap();
+            let mut board = graph
+                .build(
+                    factory::Options::new(RunEngine::Unicorn)
+                        .with_translation_cache_size_bytes(1 << 20),
+                    Bus::new(Mode::Strict),
+                    None,
+                )
+                .unwrap();
+            board.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+            board
+                .configure_armv7a(
+                    0,
+                    Config {
+                        mpidr: 0x80000000,
+                        configuration_base: 0x3e008000,
+                        cycles_per_tick: 1,
+                        cache_sizes: None,
+                    },
+                )
+                .unwrap();
+            let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            board.write_physical(0x1000, &code).unwrap();
+            let (last, before) = runs.split_last().unwrap();
+            for count in before {
+                board.run_core(0, *count, 10).unwrap();
+            }
+            let error = board.run_core(0, *last, 10).unwrap_err();
+            let cpu = board.cpu(0).unwrap();
+            let get = |register| {
+                let mut bytes = [0; 4];
+                cpu.read_register(register, &mut bytes).unwrap();
+                u32::from_le_bytes(bytes)
+            };
+            assert_eq!(get(Register::Pc), 0x1010, "{backend}: {error}");
+            assert_eq!(get(arm::CORE[0]), 1, "{backend}");
+            assert_eq!(get(arm::CORE[1]), 0x5a, "{backend}");
+            assert_eq!(get(arm::CPSR), 0xd3, "{backend}");
+            assert_eq!(board.instruction_counts(), [5], "{backend}");
+        }
     }
     /// Two exact Cortex-A7s with r2 = 0x3000 and a program each, at 0x1000 and
     /// 0x2000.
@@ -976,6 +1150,113 @@ mod tests {
             (entries.undefined, entries.irq, entries.data_abort),
             (1, 0, 0)
         );
+    }
+    /// The board answers PMU and declared cache ID reads for a Dynarmic
+    /// core in Thumb state too, and steps past each one itself. The core must
+    /// stay in Thumb state: every 16-bit instruction below follows one.
+    #[cfg(all(
+        feature = "dynarmic",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn a_dynarmic_core_stays_in_thumb_state_past_instructions_the_board_answers() {
+        let after = thumb_board_reads("dynarmic");
+        assert_eq!(after.marks, [1, 2, 3, 4], "Thumb instructions ran");
+        assert_eq!(
+            (after.pc, after.cpsr & 0x20, after.count),
+            (0x1026, 0x20, 14)
+        );
+        // The cycle counter two instructions after its enable at one cycle
+        // each, PMCR with that enable, the counter's enable bit, and the
+        // declared level 1 data cache.
+        assert_eq!(after.read, [2, 0x4103_3001, 0x8000_0000, 0x700f_e01a]);
+        assert_eq!(after.declared, 0x700f_e01a);
+    }
+    /// Unicorn runs Thumb code without the board, so its own PMU and cache
+    /// ID registers answer. The state and the instruction count agree.
+    #[test]
+    fn a_unicorn_core_stays_in_thumb_state_past_pmu_and_cache_id_reads() {
+        let after = thumb_board_reads("unicorn");
+        assert_eq!(after.marks, [1, 2, 3, 4]);
+        assert_eq!(
+            (after.pc, after.cpsr & 0x20, after.count),
+            (0x1026, 0x20, 14)
+        );
+    }
+    struct ThumbReads {
+        read: [u64; 4],
+        marks: [u64; 4],
+        declared: u64,
+        pc: u64,
+        cpsr: u64,
+        count: u64,
+    }
+    fn thumb_board_reads(backend: &str) -> ThumbReads {
+        let graph: factory::Graph = serde_json::from_value(json!({
+            "processors":[{"model":"cortex-a7","cpu_backend":backend,"released":true,
+                "mprofile":null,"rprofile":null,
+                "registers":[["Pc",0x1000],["Pstate",0xf3],[{"Arm32":{"R":6}},0x8000_0000u32]]}],
+            "ram":[{"base":0,"size":0x2000}],
+            "mappings":[{"core":0,"address":0,"physical":0,"size":0x2000,"permissions":7}],
+            "dma_mappings":[{"address":0,"physical":0,"size":0x2000,"permissions":3}],
+            "peripherals":[],"decoders":[],"instructions_per_tick":[1,1]
+        }))
+        .unwrap();
+        let mut b = graph
+            .build(
+                factory::Options::new(RunEngine::Unicorn)
+                    .with_translation_cache_size_bytes(1 << 20),
+                Bus::new(Mode::Strict),
+                None,
+            )
+            .unwrap();
+        b.set_execution_policy(ExecutionPolicy::Exact).unwrap();
+        b.configure_armv7a(
+            0,
+            Config {
+                mpidr: 0x80000000,
+                configuration_base: 0xffff0000,
+                cycles_per_tick: 1,
+                cache_sizes: Some((32768, 32768, 1048576)),
+            },
+        )
+        .unwrap();
+        // Thumb, each halfword as stored:
+        //   1000 movs r4, #0; movs r5, #0
+        //   1004 mcr p15, 0, r6, c9, c12, 1   PMCNTENSET, the cycle counter
+        //   1008 movs r4, #1; movs r1, #1
+        //   100c mcr p15, 0, r1, c9, c12, 0   PMCR.E
+        //   1010 movs r5, #2
+        //   1012 mrc p15, 0, r0, c9, c13, 0   PMCCNTR
+        //   1016 movs r7, #3
+        //   1018 mrc p15, 0, r1, c9, c12, 0   PMCR
+        //   101c mrc p15, 0, r3, c9, c12, 1   PMCNTENSET
+        //   1020 mrc p15, 1, r2, c0, c0, 0    CCSIDR
+        //   1024 movs r6, #4
+        //   1026 b .
+        let halfwords: [u16; 20] = [
+            0x2400, 0x2500, 0xee09, 0x6f3c, 0x2401, 0x2101, 0xee09, 0x1f1c, 0x2502, 0xee19, 0x0f1d,
+            0x2703, 0xee19, 0x1f1c, 0xee19, 0x3f3c, 0xee30, 0x2f10, 0x2604, 0xe7fe,
+        ];
+        b.write_physical(
+            0x1000,
+            &halfwords
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        b.run_core(0, 14, 10).unwrap();
+        let reg = |n: usize| b.read_register(0, arm::CORE[n]).unwrap();
+        ThumbReads {
+            read: [reg(0), reg(1), reg(3), reg(2)],
+            marks: [reg(4), reg(5), reg(7), reg(6)],
+            declared: b.coprocessor(0, cp(1, 0, 0, 0), None).unwrap(),
+            pc: reg(15),
+            cpsr: b.read_register(0, arm::CPSR).unwrap(),
+            count: b.instruction_counts()[0],
+        }
     }
     #[test]
     fn zero_address_observation_stops_before_emulation_and_counts_each_resumed_instruction_once() {

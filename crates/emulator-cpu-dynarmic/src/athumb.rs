@@ -135,6 +135,163 @@ pub(super) fn arm_encoding(first: u16, second: u16) -> Option<Mapped> {
     Some(Mapped::Status(status))
 }
 
+/// How a translated block of a Cortex-A7 treats a Thumb instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Batch {
+    /// The step path runs it: everything [`arm_encoding`] maps, supervisor
+    /// calls, breakpoints, hints, and whatever is not listed below.
+    Step,
+    /// It accesses no memory.
+    Plain,
+    /// One memory access, which the translation makes before it changes a
+    /// register: an access that has to replay leaves the state before it.
+    Access,
+    /// A multiple transfer, as the ARM encoding of the same base, register
+    /// list, direction and writeback for the transfer guard.
+    Transfer(u32),
+}
+
+/// The class of the Thumb instruction with these halfwords. `second` is
+/// ignored for a 16-bit instruction.
+pub(super) fn batch(first: u16, second: u16) -> Batch {
+    let (f, s) = (u32::from(first), u32::from(second));
+    if !wide(first) {
+        return match first >> 8 {
+            // Shifts, additions, moves, compares and register operations;
+            // ADD, CMP and MOV of high registers; BX and BLX.
+            0x00..=0x46 => Batch::Plain,
+            0x47 if first & 7 == 0 => Batch::Plain,
+            // LDR (literal); loads and stores with a register, immediate
+            // or SP-relative offset. None writes its base.
+            0x48..=0x9f => Batch::Access,
+            // ADR, ADD and SUB with SP; CBZ and CBNZ; extensions.
+            0xa0..=0xb3 | 0xb9 | 0xbb => Batch::Plain,
+            0xb4 | 0xb5 => transfer(0xe92d_0000 | f & 0xff | (f & 0x100) << 6),
+            // REV, REV16 and REVSH.
+            0xba if first & 0xc0 != 0x80 => Batch::Plain,
+            0xbc | 0xbd => transfer(0xe8bd_0000 | f & 0xff | (f & 0x100) << 7),
+            // IT, and NOP. The other hints leave the JIT.
+            0xbf if first & 15 != 0 || first == 0xbf00 => Batch::Plain,
+            0xc0..=0xc7 => transfer(0xe8a0_0000 | (f & 0x700) << 8 | f & 0xff),
+            0xc8..=0xcf => {
+                // LDMIA writes the base back unless it loads it.
+                let base = (f >> 8) & 7;
+                let writeback = u32::from(f & (1 << base) == 0);
+                transfer(0xe890_0000 | writeback << 21 | base << 16 | f & 0xff)
+            }
+            // Conditional branches (0xde is UDF, 0xdf SVC); B, except to itself.
+            0xd0..=0xdd => Batch::Plain,
+            0xe0..=0xe7 if first != 0xe7fe => Batch::Plain,
+            _ => Batch::Step,
+        };
+    }
+    // Whatever the step path runs through an ARM encoding stays with it.
+    if arm_encoding(first, second).is_some() {
+        return Batch::Step;
+    }
+    let base = f & 15;
+    let target = s >> 12;
+    match first >> 8 {
+        0xe8 | 0xe9 if first & 0x40 == 0 => {
+            // STMIA, LDMIA, STMDB and LDMDB with PUSH.W and POP.W; RFE and
+            // SRS (both P and U equal) are mapped above. P, U, W and L sit
+            // eight bits below their ARM positions.
+            let load = first & 0x10 != 0;
+            let valid = matches!(first & 0x180, 0x80 | 0x100)
+                && base != 15
+                && s.count_ones() >= 2
+                && s & 0x2000 == 0
+                && (if load {
+                    s & 0xc000 != 0xc000
+                } else {
+                    s & 0x8000 == 0
+                })
+                && (first & 0x20 == 0 || s & (1 << base) == 0);
+            if valid {
+                transfer(0xe800_0000 | (f & 0x1bf) << 16 | s)
+            } else {
+                Batch::Step
+            }
+        }
+        // TBB and TBH load an offset and branch. LDRD, STRD and the
+        // exclusives of this space stay with the step path.
+        0xe8 if first & 0xfff0 == 0xe8d0 && s & 0xffe0 == 0xf000 && s & 15 < 13 && base != 13 => {
+            Batch::Access
+        }
+        // Data processing with a shifted register.
+        0xea | 0xeb => Batch::Plain,
+        // Data processing with an immediate.
+        0xf0..=0xf7 if s & 0x8000 == 0 => Batch::Plain,
+        0xf0..=0xf7 => match s & 0xd000 {
+            // B<cond>.W; a condition of 111x is the system space (MSR,
+            // MRS, CPS, hints, barriers, exception returns, UDF).
+            0x8000 if first & 0x0380 != 0x0380 => Batch::Plain,
+            // B.W, except to itself.
+            0x9000 if (first, second) != (0xf7ff, 0xbffe) => Batch::Plain,
+            // BLX to ARM state, and BL.
+            0xc000 if s & 1 == 0 => Batch::Plain,
+            0xd000 => Batch::Plain,
+            _ => Batch::Step,
+        },
+        0xf8 | 0xf9 => {
+            let load = first & 0x10 != 0;
+            let size = (first >> 5) & 3;
+            let signed = first & 0x100 != 0;
+            // Stores and word loads have no signed form; the encodings of
+            // byte and halfword loads into PC are memory hints.
+            if size == 3
+                || signed && (!load || size == 2)
+                || target == 15 && !(load && size == 2)
+                || base == 15 && !load
+            {
+                return Batch::Step;
+            }
+            if base == 15 || first & 0x80 != 0 {
+                // A literal, or a 12-bit offset.
+                return Batch::Access;
+            }
+            if s & 0x800 == 0 {
+                // A register offset.
+                return if s & 0x7c0 == 0 && s & 15 < 13 {
+                    Batch::Access
+                } else {
+                    Batch::Step
+                };
+            }
+            // An 8-bit offset as P, U and W: 110 is the unprivileged form
+            // and 0x0 undefined; a base written back differs from the target.
+            match (s >> 8) & 7 {
+                0b110 | 0b000 | 0b010 => Batch::Step,
+                index if index & 1 != 0 && base == target => Batch::Step,
+                _ => Batch::Access,
+            }
+        }
+        // Register shifts, extensions, parallel and saturating arithmetic,
+        // multiplications and divisions.
+        0xfa | 0xfb => Batch::Plain,
+        _ => Batch::Step,
+    }
+}
+
+/// A multiple transfer the guard accepts, as `batch_instruction` does for
+/// ARM state: a base other than PC, at least one register, and a base
+/// written back only when the list leaves it out or stores it first.
+fn transfer(word: u32) -> Batch {
+    let base = (word >> 16) & 15;
+    let list = word & 0xffff;
+    let load = word & (1 << 20) != 0;
+    if base != 15
+        && list != 0
+        && (word & (1 << 21) == 0
+            || list & (1 << base) == 0
+            || (!load && list.trailing_zeros() == base))
+    {
+        Batch::Transfer(word)
+    } else {
+        Batch::Step
+    }
+}
+
 /// What the step path does with a Thumb instruction before the JIT.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Step {
@@ -146,6 +303,23 @@ pub(super) enum Step {
     Aborted,
     /// The JIT runs it.
     Jit { boundary: bool },
+}
+
+/// For the shim: the class of a Thumb instruction of an ARMv7-A core, first
+/// halfword in the low bits. 0 steps it, 1 is plain, 2 a single access, and
+/// 3 a multiple transfer with its ARM encoding in the high half.
+pub(super) extern "C" fn batch_instruction(instruction: u32) -> u64 {
+    match batch(instruction as u16, (instruction >> 16) as u16) {
+        Batch::Step => 0,
+        Batch::Plain => 1,
+        Batch::Access => 2,
+        Batch::Transfer(word) => 3 | u64::from(word) << 32,
+    }
+}
+
+/// For the shim of a core whose Thumb code is all stepped.
+pub(super) extern "C" fn step_instruction(_: u32) -> u64 {
+    0
 }
 
 impl Core {
@@ -359,6 +533,146 @@ mod tests {
         );
         // LDRSB.W r0, [r1, #1] is an ordinary load.
         assert_eq!(status(0xf991, 0x0001), None);
+    }
+
+    #[test]
+    fn the_step_path_keeps_every_instruction_it_maps() {
+        // Whatever the step path maps to an ARM encoding never enters a
+        // translated block: every 16-bit instruction and every pair.
+        let firsts = (0..0xe800u16).map(|first| (first, 0..=0u16));
+        let pairs = (0xe800..=u16::MAX).map(|first| (first, 0..=u16::MAX));
+        for (first, seconds) in firsts.chain(pairs) {
+            for second in seconds {
+                if arm_encoding(first, second).is_some() {
+                    assert_eq!(
+                        batch(first, second),
+                        Batch::Step,
+                        "{first:04x} {second:04x}"
+                    );
+                }
+            }
+        }
+        // AND r3, r3, #0x20 and a BL whose halfwords read as the ARM words
+        // of WFI and CLREX are what Thumb says they are.
+        assert_eq!(batch(0xf003, 0x0320), Batch::Plain);
+        assert_eq!(batch(0xf01f, 0xf57f), Batch::Plain);
+    }
+
+    #[test]
+    fn thumb_instructions_that_leave_the_jit_are_stepped() {
+        for (first, second) in [
+            (0xdf01, 0),      // svc 1
+            (0xde00, 0),      // udf
+            (0xbe00, 0),      // bkpt
+            (0xbf10, 0),      // yield
+            (0xbf20, 0),      // wfe
+            (0xbf30, 0),      // wfi
+            (0xbf40, 0),      // sev
+            (0xb650, 0),      // setend le
+            (0xb662, 0),      // cpsie i
+            (0xe7fe, 0),      // b .
+            (0xf7ff, 0xbffe), // b.w .
+            (0xf3af, 0x8000), // nop.w
+            (0xf3af, 0x8003), // wfi.w
+            (0xf3bf, 0x8f4f), // dsb
+            (0xf3bf, 0x8f6f), // isb
+            (0xf7f0, 0xa000), // udf.w
+            (0xe9d2, 0x7804), // ldrd r7, r8, [r2, #16]
+            (0xe9c2, 0x3404), // strd r3, r4, [r2, #16]
+            (0xf852, 0x0e04), // ldrt r0, [r2, #4]
+            (0xf892, 0xf000), // pld [r2]
+            (0xf852, 0x0044), // ldr r0, [r2, r4] with a reserved bit set
+            (0xed92, 0x0a00), // vldr s0, [r2]
+            (0xee10, 0x0f10), // mrc p15, 0, r0, c0, c0, 0
+            (0xb400, 0),      // push {}
+            (0xe8b2, 0x0004), // ldmia r2!, {r2}
+            (0xe892, 0x2001), // ldmia r2, {r0, sp}
+            (0xe8a2, 0x0005), // stmia r2!, {r0, r2}
+            (0xc205, 0),      // stmia r2!, {r0, r2}: the base is not first
+        ] {
+            assert_eq!(
+                batch(first, second),
+                Batch::Step,
+                "{first:04x} {second:04x}"
+            );
+        }
+    }
+
+    #[test]
+    fn thumb_block_instructions_are_classified() {
+        for (first, second) in [
+            (0x2105, 0),      // movs r1, #5
+            (0x4770, 0),      // bx lr
+            (0x4788, 0),      // blx r1
+            (0xa003, 0),      // adr r0, .
+            (0xb082, 0),      // sub sp, #8
+            (0xb109, 0),      // cbz r1, .
+            (0xb2c8, 0),      // uxtb r0, r1
+            (0xba08, 0),      // rev r0, r1
+            (0xbf0c, 0),      // ite eq
+            (0xbf00, 0),      // nop
+            (0xd1ff, 0),      // bne .
+            (0xe7fc, 0),      // b .
+            (0xea6f, 0x0100), // mvn.w r1, r0
+            (0xf04f, 0x0207), // mov.w r2, #7
+            (0xf240, 0x13f3), // movw r3, #0x1f3
+            (0xf000, 0xf815), // bl
+            (0xf000, 0xe80a), // blx
+            (0xf000, 0x8001), // beq.w
+            (0xf000, 0xb801), // b.w
+            (0xfb01, 0xf402), // mul r4, r1, r2
+            (0xfb91, 0xf0f2), // sdiv r0, r1, r2
+            (0xfa01, 0xf002), // lsl.w r0, r1, r2
+        ] {
+            assert_eq!(
+                batch(first, second),
+                Batch::Plain,
+                "{first:04x} {second:04x}"
+            );
+        }
+        for (first, second) in [
+            (0x4914, 0),      // ldr r1, [pc, #0x50]
+            (0x5d10, 0),      // ldrb r0, [r2, r4]
+            (0x6091, 0),      // str r1, [r2, #8]
+            (0x8871, 0),      // ldrh r1, [r6, #2]
+            (0x9801, 0),      // ldr r0, [sp, #4]
+            (0xe8df, 0xf000), // tbb [pc, r0]
+            (0xe8d1, 0xf012), // tbh [r1, r2, lsl #1]
+            (0xf8d6, 0xb010), // ldr.w r11, [r6, #16]
+            (0xf8a6, 0x300a), // strh.w r3, [r6, #10]
+            (0xf9b2, 0x1002), // ldrsh.w r1, [r2, #2]
+            (0xf8df, 0x0010), // ldr.w r0, [pc, #16]
+            (0xf852, 0x0024), // ldr.w r0, [r2, r4, lsl #2]
+            (0xf852, 0x0c04), // ldr r0, [r2, #-4]
+            (0xf84d, 0x4d04), // str r4, [sp, #-4]!
+            (0xf85d, 0x9b04), // ldr r9, [sp], #4
+            (0xf85d, 0xfb04), // ldr pc, [sp], #4
+        ] {
+            assert_eq!(
+                batch(first, second),
+                Batch::Access,
+                "{first:04x} {second:04x}"
+            );
+        }
+        for (first, second, arm) in [
+            (0xb530, 0, 0xe92d_4030u32),   // push {r4, r5, lr}
+            (0xbd30, 0, 0xe8bd_8030),      // pop {r4, r5, pc}
+            (0xc218, 0, 0xe8a2_0018),      // stmia r2!, {r3, r4}
+            (0xca24, 0, 0xe892_0024),      // ldmia r2, {r2, r5}
+            (0xca18, 0, 0xe8b2_0018),      // ldmia r2!, {r3, r4}
+            (0xe92d, 0x0380, 0xe92d_0380), // push.w {r7, r8, r9}
+            (0xe8bd, 0x1c00, 0xe8bd_1c00), // pop.w {r10, r11, r12}
+            (0xe8a7, 0x001e, 0xe8a7_001e), // stmia.w r7!, {r1-r4}
+            (0xe917, 0x0f00, 0xe917_0f00), // ldmdb r7, {r8-r11}
+        ] {
+            assert_eq!(
+                batch(first, second),
+                Batch::Transfer(arm),
+                "{first:04x} {second:04x}"
+            );
+            // The transfer guard and the ARM classifier read it as one.
+            assert_eq!(super::super::batch_instruction(arm), 3, "{arm:#010x}");
+        }
     }
 
     #[test]

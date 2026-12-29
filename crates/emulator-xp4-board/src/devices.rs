@@ -423,12 +423,54 @@ impl<T: Device> Device for Connected<T> {
     }
 }
 
+// Keep the shared handle private so borrowing pads always goes through
+// the wiring decision, including for devices without an MMIO window.
+mod pads {
+    use super::Devices;
+    use fujimod_emulator_ip::socionext::gpio::SharedPins;
+
+    pub(super) struct Bank(SharedPins);
+    impl Bank {
+        pub(super) fn new(pins: SharedPins) -> Self {
+            Self(pins)
+        }
+    }
+
+    pub(super) enum Access {
+        Driver,
+        SampleOnly,
+        #[cfg(test)]
+        BankInput,
+    }
+
+    impl Devices {
+        pub(super) fn with_pins<T>(
+            &mut self,
+            access: Access,
+            missing: &str,
+            wire: impl FnOnce(&mut Self, SharedPins) -> Result<T, String>,
+        ) -> Result<T, String> {
+            let pins = self.pins.as_ref().ok_or(missing)?.0.clone();
+            let id = self.models.len();
+            let result = wire(self, pins)?;
+            if let Access::Driver = access {
+                if self.models.len() != id + 1 {
+                    return Err("a pad driver must install exactly one model".into());
+                }
+                self.pad_drivers.insert(id);
+            }
+            Ok(result)
+        }
+    }
+}
+use pads::Access::{Driver, SampleOnly};
+
 pub struct Devices {
     // The host and Session must observe the same physical contact handle.
     card_contacts: BTreeMap<usize, fujimod_emulator_devices::parts::card_contacts::Contacts>,
     models: Vec<Option<Box<dyn Device>>>,
     windows: Vec<(u64, u64, usize)>,
-    pins: Option<fujimod_emulator_ip::socionext::gpio::SharedPins>,
+    pins: Option<pads::Bank>,
     dials: BTreeMap<String, fujimod_emulator_devices::parts::encoder_input::EncoderInput>,
     dial_nodes: BTreeMap<String, String>,
     declared_names: Vec<(String, usize)>,
@@ -451,12 +493,9 @@ pub struct Devices {
     /// `serial_links` also change when they start or finish an exchange.
     serial_controllers: Vec<usize>,
     serial_drivers: Vec<usize>,
-    /// The GPIO bank and the models that drive its shared pins, whose
-    /// deadline reads the pins' levels and queued input changes. An
-    /// X-Processor Pro peer leaves the bank undeclared.
+    /// GPIO observes both immediate pad levels and queued changes.
     gpio: Option<usize>,
-    pin_peers: Vec<usize>,
-    undeclared_pin_peers: bool,
+    pad_drivers: BTreeSet<usize>,
     /// The declared imaging sensor, for engines that develop its pictures.
     sensor: Option<fujimod_emulator_sensor_input::sensor::Sensor>,
     /// The display outputs' frame clocks, which a sensor programmed to wait for the display
@@ -522,6 +561,9 @@ impl Devices {
         self.windows
             .extend(ranges.into_iter().map(|(a, b)| (a, b, id)));
         self.models.push(Some(Box::new(model)));
+        // Byte and stop completions, IRQ work and the touch queue belong to
+        // this controller. Host input edits go through the same node.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
 
@@ -564,7 +606,7 @@ impl Devices {
         if lo < end {
             self.windows.push((lo, end, id));
         }
-        self.pins = Some(pins);
+        self.pins = Some(pads::Bank::new(pins));
         self.gpio = Some(id);
         Ok(())
     }
@@ -581,16 +623,19 @@ impl Devices {
             .sensor
             .clone()
             .ok_or("An imaging read-out hold requires the imaging wiring")?;
-        let pins = self
-            .pins
-            .clone()
-            .ok_or("An imaging read-out hold requires GPIO wiring")?;
-        let hold = std::sync::Arc::new(std::sync::Mutex::new(ReadoutHold { sensor, port, pin }));
-        let mut pins = pins.lock().unwrap();
-        hold.lock().unwrap().follow(&pins);
-        pins.watch(0, hold.clone());
-        pins.watch(3 + pin / 8, hold);
-        Ok(())
+        self.with_pins(
+            SampleOnly,
+            "An imaging read-out hold requires GPIO wiring",
+            |_, pins| {
+                let hold =
+                    std::sync::Arc::new(std::sync::Mutex::new(ReadoutHold { sensor, port, pin }));
+                let mut pins = pins.lock().unwrap();
+                hold.lock().unwrap().follow(&pins);
+                pins.watch(0, hold.clone());
+                pins.watch(3 + pin / 8, hold);
+                Ok(())
+            },
+        )
     }
     pub fn temperature(&mut self, value: i32, ticks: u64) -> Result<(), String> {
         let ranges = [
@@ -625,25 +670,25 @@ impl Devices {
         bank_inputs: Vec<(bool, u8, u16)>,
         eye_commit: bool,
     ) -> Result<(), String> {
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("Power SPI requires physical GPIO wiring")?
-            .clone();
-        let part = fujimod_emulator_xp4_io::power_serial::PowerSerial::new(
-            pins,
-            port,
-            pin,
-            active_high,
-            idle,
-            inputs,
-            rtc_ticks,
-            command_output,
-        )?
-        .with_bank_inputs(bank_inputs)?
-        .with_eye_commit(eye_commit);
-        self.pin_peers.push(self.models.len());
-        self.spi_input(base, Box::new(part))
+        self.with_pins(
+            Driver,
+            "Power SPI requires physical GPIO wiring",
+            |devices, pins| {
+                let part = fujimod_emulator_xp4_io::power_serial::PowerSerial::new(
+                    pins,
+                    port,
+                    pin,
+                    active_high,
+                    idle,
+                    inputs,
+                    rtc_ticks,
+                    command_output,
+                )?
+                .with_bank_inputs(bank_inputs)?
+                .with_eye_commit(eye_commit);
+                devices.spi_input(base, Box::new(part))
+            },
+        )
     }
 
     pub fn checksum_power_spi(
@@ -661,30 +706,31 @@ impl Devices {
         rules: Option<fujimod_emulator_xp4_io::checksum_power_serial::PeerRules>,
         input_masks: BTreeMap<u8, u16>,
     ) -> Result<(), String> {
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("Checksum power SPI requires physical GPIO wiring")?
-            .clone();
-        let part = fujimod_emulator_xp4_io::checksum_power_serial::ChecksumPowerSerial::new(
-            pins,
-            port,
-            pin,
-            active_high,
-            idle,
-            inputs,
-            disable_writes,
-            rtc,
-            retained_registers,
-            alarm,
-        )?
-        .with_input_masks(input_masks)?;
-        let part = match rules {
-            Some(rules) => part.with_rules(rules)?,
-            None => part,
-        };
-        self.pin_peers.push(self.models.len());
-        self.spi_input(base, Box::new(part))
+        self.with_pins(
+            Driver,
+            "Checksum power SPI requires physical GPIO wiring",
+            |devices, pins| {
+                let part =
+                    fujimod_emulator_xp4_io::checksum_power_serial::ChecksumPowerSerial::new(
+                        pins,
+                        port,
+                        pin,
+                        active_high,
+                        idle,
+                        inputs,
+                        disable_writes,
+                        rtc,
+                        retained_registers,
+                        alarm,
+                    )?
+                    .with_input_masks(input_masks)?;
+                let part = match rules {
+                    Some(rules) => part.with_rules(rules)?,
+                    None => part,
+                };
+                devices.spi_input(base, Box::new(part))
+            },
+        )
     }
 
     pub fn adc(
@@ -759,6 +805,9 @@ impl Devices {
         self.windows
             .extend(ranges.map(|(a, b)| (config.base + a, config.base + b, id)));
         self.usb = Some(model);
+        // Only the controller's queue sets the next tick. Host link changes
+        // and transactions enter through this node on the stopped board.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn usb_phy(
@@ -779,6 +828,8 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.extend(ranges.map(|(a, b)| (a, b, id)));
+        // The indexed port has no autonomous work, even during a strobe.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
 
@@ -849,6 +900,9 @@ impl Devices {
         let id = self.models.len();
         self.models.push(Some(Box::new(model)));
         self.windows.push((base, base + 0x604, id));
+        // Each output stores its own phase edge. It publishes the frame
+        // clock and reads pixels only at scanout.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn sd_host(
@@ -1327,6 +1381,9 @@ impl Devices {
         self.windows
             .extend(windows.into_iter().map(|(lo, hi)| (lo, hi, id)));
         self.models.push(Some(Box::new(model)));
+        // Pass and picture ticks are stored locally. DMA queues are read
+        // when the pass runs, not when asking for its deadline.
+        self.deadline_inputs.insert(id, Vec::new());
         Ok(())
     }
     pub fn usb_condition(&mut self, base: u64, present: bool) -> Result<(), String> {
@@ -1902,14 +1959,16 @@ impl Devices {
                 (0..count).filter(|&source| source != device).collect(),
             )?;
         }
-        if let Some(gpio) = self.gpio
-            && !self.undeclared_pin_peers
-        {
-            // The pins change in the bank's own callbacks, in its peers'
-            // exchanges (their own accesses, or the DMA engines' transfers
-            // through them) and from the host through the bank.
-            let mut sources: BTreeSet<usize> = self.pin_peers.iter().copied().collect();
-            if !self.pin_peers.is_empty() {
+        if let Some(gpio) = self.gpio {
+            // Host inputs and output watchers run through the bank. SPI
+            // peers can also drive pads during DMA exchanges.
+            // Pro ports move their own pads. PL330 only moves bytes.
+            let mut sources = self.pad_drivers;
+            if self
+                .serial_controllers
+                .iter()
+                .any(|id| sources.contains(id))
+            {
                 sources.extend(&self.serial_drivers);
             }
             sources.remove(&gpio);
@@ -1944,8 +2003,7 @@ impl Devices {
             serial_controllers: Vec::new(),
             serial_drivers: Vec::new(),
             gpio: None,
-            pin_peers: Vec::new(),
-            undeclared_pin_peers: false,
+            pad_drivers: BTreeSet::new(),
             sensor: None,
             display_clock: Default::default(),
         }
@@ -1998,15 +2056,16 @@ impl Devices {
         &mut self,
         config: fujimod_emulator_xp4_io::stabilizer_link::Config,
     ) -> Result<(), String> {
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The stabilizer link requires physical GPIO wiring")?
-            .clone();
-        let base = config.base;
-        let link = fujimod_emulator_xp4_io::stabilizer_link::StabilizerLink::new(pins, config)?;
-        self.pin_peers.push(self.models.len());
-        self.spi_input(base, Box::new(link))
+        self.with_pins(
+            Driver,
+            "The stabilizer link requires physical GPIO wiring",
+            |devices, pins| {
+                let base = config.base;
+                let link =
+                    fujimod_emulator_xp4_io::stabilizer_link::StabilizerLink::new(pins, config)?;
+                devices.spi_input(base, Box::new(link))
+            },
+        )
     }
     /// A stepper-motor driver behind an SPI controller: its input peer,
     /// which drives its report pads through the GPIO bank.
@@ -2014,15 +2073,15 @@ impl Devices {
         &mut self,
         config: fujimod_emulator_xp4_io::motor_driver::Config,
     ) -> Result<(), String> {
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The motor driver requires physical GPIO wiring")?
-            .clone();
-        let base = config.base;
-        let driver = fujimod_emulator_xp4_io::motor_driver::MotorDriver::new(pins, config)?;
-        self.pin_peers.push(self.models.len());
-        self.spi_input(base, Box::new(driver))
+        self.with_pins(
+            Driver,
+            "The motor driver requires physical GPIO wiring",
+            |devices, pins| {
+                let base = config.base;
+                let driver = fujimod_emulator_xp4_io::motor_driver::MotorDriver::new(pins, config)?;
+                devices.spi_input(base, Box::new(driver))
+            },
+        )
     }
     /// Attach the X-mount lens to its declared SPI and GPIO controllers.
     pub fn xp4_lens_link(
@@ -2030,35 +2089,36 @@ impl Devices {
         config: fujimod_emulator_xp4_io::lens_link::Config,
         discovery: bool,
     ) -> Result<fujimod_emulator_xp4_io::lens_link::LensLink, String> {
-        let pins = self
-            .pins
-            .clone()
-            .ok_or("The XP4 lens link requires GPIO wiring")?;
-        let base = config.base;
-        let lens = fujimod_emulator_xp4_io::lens_link::LensLink::new(pins, config)?;
-        lens.set_discovery(discovery)?;
-        if let Some(port) = lens.mounted_lens()? {
-            // Virtual focus (fujimod_emulator_imaging::focus), as on the XP5 X-mount wire: the
-            // focus statistics (`statistics::FocusFrame`) blur the board's picture by the
-            // distance of the lens's focus motor from the picture's focus position, so a stock
-            // contrast scan finds a peak. The lens gives its blur circle in micrometres; the
-            // picture is the width of the APS-C sensor.
-            const SENSOR_WIDTH_UM: f64 = 23_500.;
-            let (min, max) = port.focus_range();
-            let blur = port
-                .defocus_circle_um()
-                .map(|um| f64::from(um) / SENSOR_WIDTH_UM);
-            let motor = port.clone();
-            fujimod_emulator_imaging::focus::attach_lens(
-                move |now| motor.focus(now).0.max(0) as u16,
-                min.max(0) as u16,
-                max.max(0) as u16,
-                blur,
-            );
-        }
-        self.pin_peers.push(self.models.len());
-        self.spi_input(base, Box::new(lens.clone()))?;
-        Ok(lens)
+        self.with_pins(
+            Driver,
+            "The XP4 lens link requires GPIO wiring",
+            |devices, pins| {
+                let base = config.base;
+                let lens = fujimod_emulator_xp4_io::lens_link::LensLink::new(pins, config)?;
+                lens.set_discovery(discovery)?;
+                if let Some(port) = lens.mounted_lens()? {
+                    // Virtual focus (fujimod_emulator_imaging::focus), as on the XP5 X-mount wire: the
+                    // focus statistics (`statistics::FocusFrame`) blur the board's picture by the
+                    // distance of the lens's focus motor from the picture's focus position, so a stock
+                    // contrast scan finds a peak. The lens gives its blur circle in micrometres; the
+                    // picture is the width of the APS-C sensor.
+                    const SENSOR_WIDTH_UM: f64 = 23_500.;
+                    let (min, max) = port.focus_range();
+                    let blur = port
+                        .defocus_circle_um()
+                        .map(|um| f64::from(um) / SENSOR_WIDTH_UM);
+                    let motor = port.clone();
+                    fujimod_emulator_imaging::focus::attach_lens(
+                        move |now| motor.focus(now).0.max(0) as u16,
+                        min.max(0) as u16,
+                        max.max(0) as u16,
+                        blur,
+                    );
+                }
+                devices.spi_input(base, Box::new(lens.clone()))?;
+                Ok(lens)
+            },
+        )
     }
     pub fn spi(&mut self, base: u64, miso: bool) -> Result<(), String> {
         self.spi_input(base, Box::new(fujimod_emulator_xp4_io::spi::FixedPin(miso)))
@@ -2240,8 +2300,7 @@ impl Devices {
             serial_controllers: Vec::new(),
             serial_drivers: vec![1],
             gpio: None,
-            pin_peers: Vec::new(),
-            undeclared_pin_peers: false,
+            pad_drivers: BTreeSet::new(),
             sensor: None,
             display_clock: Default::default(),
         };
@@ -2403,12 +2462,11 @@ impl Devices {
         }
         let mut model = DiscoveryPort::attached(base, peer)?.with_replies(replies)?;
         if let Some((port, pin, active_high)) = select {
-            let pins = self
-                .pins
-                .as_ref()
-                .ok_or("The serial select requires GPIO wiring")?
-                .clone();
-            model = model.with_select(pins, port, 0, pin, active_high)?;
+            model = self.with_pins(
+                SampleOnly,
+                "The serial select requires GPIO wiring",
+                |_, pins| model.with_select(pins, port, 0, pin, active_high),
+            )?;
         }
         if let Some(clock) = clock {
             model = model.with_clock(clock)?;
@@ -2584,38 +2642,34 @@ impl Devices {
         {
             return Err("Overlapping X-Processor Pro lens port".into());
         }
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The lens requires GPIO wiring")?
-            .clone();
-        self.undeclared_pin_peers = true;
-        let model = LensPort::new(
-            link,
-            Profile {
-                page: lens.page,
-                replies: lens.replies.into_iter().collect(),
-            },
-            Timing {
-                ready: lens.ready_ticks,
-                release: lens.release_ticks,
-                drive: lens.drive_ticks,
-                poll: lens.poll_ticks,
-            },
-            Wiring {
-                base,
-                power: lens.power,
-                ready: lens.ready,
-                line: lens.line,
-                contacts: lens.contacts,
-            },
-            pins,
-            lines,
-        )?;
-        let id = self.models.len();
-        self.models.push(Some(Box::new(model)));
-        self.windows.push((base, base + REGISTERS, id));
-        Ok(())
+        self.with_pins(Driver, "The lens requires GPIO wiring", |devices, pins| {
+            let model = LensPort::new(
+                link,
+                Profile {
+                    page: lens.page,
+                    replies: lens.replies.into_iter().collect(),
+                },
+                Timing {
+                    ready: lens.ready_ticks,
+                    release: lens.release_ticks,
+                    drive: lens.drive_ticks,
+                    poll: lens.poll_ticks,
+                },
+                Wiring {
+                    base,
+                    power: lens.power,
+                    ready: lens.ready,
+                    line: lens.line,
+                    contacts: lens.contacts,
+                },
+                pins,
+                lines,
+            )?;
+            let id = devices.models.len();
+            devices.models.push(Some(Box::new(model)));
+            devices.windows.push((base, base + REGISTERS, id));
+            Ok(())
+        })
     }
     /// An in-body stabilizer controller on a second serial port, sharing
     /// `link` with the PL330 as the lens does.
@@ -2635,65 +2689,69 @@ impl Devices {
         {
             return Err("Overlapping X-Processor Pro stabilizer port".into());
         }
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The stabilizer requires GPIO wiring")?
-            .clone();
-        self.undeclared_pin_peers = true;
-        let model = LensPort::new(
-            link,
-            Profile {
-                // A read session answers header 0xffff (no pages), so the
-                // information page is never used.
-                page: vec![0],
-                replies: peer.replies.into_iter().collect(),
+        self.with_pins(
+            Driver,
+            "The stabilizer requires GPIO wiring",
+            |devices, pins| {
+                let model = LensPort::new(
+                    link,
+                    Profile {
+                        // A read session answers header 0xffff (no pages), so the
+                        // information page is never used.
+                        page: vec![0],
+                        replies: peer.replies.into_iter().collect(),
+                    },
+                    Timing {
+                        ready: peer.ready_ticks,
+                        release: peer.release_ticks,
+                        drive: peer.ready_ticks,
+                        poll: peer.poll_ticks,
+                    },
+                    Wiring {
+                        base,
+                        power: peer.power,
+                        ready: peer.ready,
+                        line: peer.line,
+                        contacts: Vec::new(),
+                    },
+                    pins,
+                    lines,
+                )?;
+                let id = devices.models.len();
+                devices.models.push(Some(Box::new(model)));
+                devices.windows.push((base, base + REGISTERS, id));
+                Ok(())
             },
-            Timing {
-                ready: peer.ready_ticks,
-                release: peer.release_ticks,
-                drive: peer.ready_ticks,
-                poll: peer.poll_ticks,
-            },
-            Wiring {
-                base,
-                power: peer.power,
-                ready: peer.ready,
-                line: peer.line,
-                contacts: Vec::new(),
-            },
-            pins,
-            lines,
-        )?;
-        let id = self.models.len();
-        self.models.push(Some(Box::new(model)));
-        self.windows.push((base, base + REGISTERS, id));
-        Ok(())
+        )
     }
     pub fn xpp_shutter(&mut self, shutter: crate::definition::XppShutter) -> Result<(), String> {
         use fujimod_emulator_xpp::shutter::{Shutter, Timing, Wiring};
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The shutter requires GPIO wiring")?
-            .clone();
-        self.undeclared_pin_peers = true;
-        let model = Shutter::new(
-            Wiring {
-                mode: shutter.mode,
-                motor: shutter.motor,
-                sensors: shutter.sensors,
-                line: shutter.line,
+        self.with_pins(
+            Driver,
+            "The shutter requires GPIO wiring",
+            |devices, pins| {
+                let model = Shutter::new(
+                    Wiring {
+                        mode: shutter.mode,
+                        motor: shutter.motor,
+                        sensors: shutter.sensors,
+                        line: shutter.line,
+                    },
+                    Timing {
+                        step: shutter.step_ticks,
+                        poll: shutter.poll_ticks,
+                    },
+                    shutter.positions,
+                    pins,
+                )?;
+                let id = devices.models.len();
+                devices.models.push(Some(Box::new(model)));
+                // The shutter samples the motor pins at a poll. Only its own
+                // advance moves the stored poll, step and release ticks.
+                devices.deadline_inputs.insert(id, Vec::new());
+                Ok(())
             },
-            Timing {
-                step: shutter.step_ticks,
-                poll: shutter.poll_ticks,
-            },
-            shutter.positions,
-            pins,
-        )?;
-        self.models.push(Some(Box::new(model)));
-        Ok(())
+        )
     }
     pub fn xpp_stepper(
         &mut self,
@@ -2710,58 +2768,64 @@ impl Devices {
         {
             return Err("Overlapping X-Processor Pro stepper driver port".into());
         }
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("The stepper driver requires GPIO wiring")?
-            .clone();
-        let pad = |(bank, pin, line): (usize, usize, usize)| Pad { bank, pin, line };
-        let model = StepperPort::new(
-            Wiring {
-                base,
-                motors: stepper
-                    .motors
-                    .into_iter()
-                    .map(|m| Motor {
-                        command: m.command,
-                        busy: m.busy.map(pad),
-                        sensor: m.sensor.map(|(b, p, l, n)| (pad((b, p, l)), n)),
-                        home: m.home.map(|(b, p, l, rise, fall)| {
-                            fujimod_emulator_xpp::stepper::Home {
-                                pad: pad((b, p, l)),
-                                rise,
-                                fall,
-                            }
-                        }),
-                    })
-                    .collect(),
+        self.with_pins(
+            Driver,
+            "The stepper driver requires GPIO wiring",
+            |devices, pins| {
+                let pad = |(bank, pin, line): (usize, usize, usize)| Pad { bank, pin, line };
+                let model = StepperPort::new(
+                    Wiring {
+                        base,
+                        motors: stepper
+                            .motors
+                            .into_iter()
+                            .map(|m| Motor {
+                                command: m.command,
+                                busy: m.busy.map(pad),
+                                sensor: m.sensor.map(|(b, p, l, n)| (pad((b, p, l)), n)),
+                                home: m.home.map(|(b, p, l, rise, fall)| {
+                                    fujimod_emulator_xpp::stepper::Home {
+                                        pad: pad((b, p, l)),
+                                        rise,
+                                        fall,
+                                    }
+                                }),
+                            })
+                            .collect(),
+                    },
+                    Timing {
+                        step: stepper.step_ticks,
+                    },
+                    pins,
+                    lines,
+                )?;
+                let id = devices.models.len();
+                devices.models.push(Some(Box::new(model)));
+                devices.windows.push((base, base + REGISTERS, id));
+                Ok(())
             },
-            Timing {
-                step: stepper.step_ticks,
-            },
-            pins,
-            lines,
-        )?;
-        let id = self.models.len();
-        self.models.push(Some(Box::new(model)));
-        self.windows.push((base, base + REGISTERS, id));
-        Ok(())
+        )
     }
     pub fn xpp_key_lines(
         &mut self,
         keys: crate::definition::XppKeyLines,
         lines: fujimod_emulator_xpp::resets::ExternalLines,
     ) -> Result<(), String> {
-        let pins = self
-            .pins
-            .as_ref()
-            .ok_or("Key lines require GPIO wiring")?
-            .clone();
-        self.undeclared_pin_peers = true;
-        let model =
-            fujimod_emulator_xpp::keys::KeyLines::new(&keys.lines, keys.poll_ticks, pins, lines)?;
-        self.models.push(Some(Box::new(model)));
-        Ok(())
+        self.with_pins(
+            SampleOnly,
+            "Key lines require GPIO wiring",
+            |devices, pins| {
+                // Key lines only sample the pads.
+                let model = fujimod_emulator_xpp::keys::KeyLines::new(
+                    &keys.lines,
+                    keys.poll_ticks,
+                    pins,
+                    lines,
+                )?;
+                devices.models.push(Some(Box::new(model)));
+                Ok(())
+            },
+        )
     }
     pub fn xpp_sd(
         &mut self,
@@ -3502,6 +3566,437 @@ mod imaging_admission_tests {
 #[cfg(test)]
 mod graph_tests {
     use super::Devices;
+    use fujimod_emulator::board::bus::{Bus, Mode};
+    use fujimod_emulator_devices::test_host::TestHost;
+
+    // Run the same wiring twice. The second bus has to ask the model on
+    // every wake. A read of an unrelated SPI control word forces a wake
+    // even on idle ticks, after we have delivered any due event ourselves.
+    fn exercise(
+        name: &str,
+        make: impl Fn() -> Devices,
+        ticks: u64,
+        step: impl Fn(&mut Bus, &mut TestHost, usize),
+    ) -> (Vec<u64>, TestHost) {
+        const SPI: u64 = 0xfff32000;
+        let mut sides = [true, false].map(|declare| {
+            let mut devices = make();
+            devices.spi(SPI, true).unwrap();
+            let (mut graph, names) = devices.into_graph().unwrap();
+            let id = names[name];
+            assert_eq!(graph.nodes[id].deadline_inputs, Some(vec![]), "{name}");
+            if !declare {
+                graph.nodes[id].deadline_inputs = None;
+            }
+            let bus = Bus::from_graph_one_bus(Mode::Strict, graph).unwrap();
+            (bus, TestHost::new(), id, None)
+        });
+        let mut fired = Vec::new();
+        for now in 0..ticks {
+            for (bus, host, id, _) in &mut sides {
+                host.now = now;
+                step(bus, host, *id);
+            }
+            for wake in [false, true] {
+                for (bus, host, id, kept) in &mut sides {
+                    if wake {
+                        bus.access(host, 0, 0, SPI, 4, None).unwrap();
+                    }
+                    // Distinguish an explicit None (especially for the PHY)
+                    // from a missing report. Drain the entire refresh.
+                    let mut report = None;
+                    for (node, at) in bus.changed_deadlines(now) {
+                        if node == *id {
+                            report = Some(at);
+                        }
+                    }
+                    if wake {
+                        assert!(report.is_some(), "{name} missing from wake at {now}");
+                    }
+                    *kept = report.unwrap_or(*kept);
+                    assert_eq!(
+                        *kept,
+                        bus.device_dyn(*id).unwrap().next_deadline(now),
+                        "{name} at {now}"
+                    );
+                }
+                assert_eq!(sides[0].3, sides[1].3, "{name} at {now}");
+                if sides[0].3.is_some_and(|at| at <= now) {
+                    assert!(!wake, "{name} still due at {now}");
+                    fired.push(now);
+                    for (bus, host, id, _) in &mut sides {
+                        bus.event(host, *id, None).unwrap();
+                    }
+                }
+            }
+        }
+        let [(bus, host, id, _), (reference, other, _, _)] = sides;
+        assert_eq!(
+            bus.device_dyn(id).unwrap().save(),
+            reference.device_dyn(id).unwrap().save()
+        );
+        assert_eq!(host.irqs, other.irqs);
+        assert_eq!(host.levels, other.levels);
+        (fired, host)
+    }
+
+    fn write(bus: &mut Bus, host: &mut TestHost, address: u64, value: u64) {
+        bus.access(host, 0, 0, address, 4, Some(value)).unwrap();
+    }
+
+    #[test]
+    fn lcdc0_deadlines_follow_phase_edges_and_restarts() {
+        display_deadlines("xp4-lcdc0", 0xfff7a000, 0xfffa9000);
+    }
+
+    #[test]
+    fn lcdc1_deadlines_follow_phase_edges_and_restarts() {
+        display_deadlines("xp4-lcdc1", 0xfffa9000, 0xfff7a000);
+    }
+
+    fn display_deadlines(name: &str, base: u64, other: u64) {
+        let make = || {
+            let mut d = Devices::empty();
+            d.lcdc(base, 2, [112, 113], None, None, None, Some(80))
+                .unwrap();
+            d.lcdc(other, 2, [117, 118], None, None, None, Some(80))
+                .unwrap();
+            d
+        };
+        let (fired, _) = exercise(name, make, 200, |bus, host, _| {
+            match host.now {
+                0 | 5 => {
+                    // Both outputs publish to the shared frame clock.
+                    let output = if host.now == 0 { base } else { other };
+                    for (offset, value) in [
+                        (0x10, 8),
+                        (0x14, 0x10004),
+                        (0x18, 0x10002),
+                        (0x1c, 5),
+                        (0x20, 0x10002),
+                        (0x24, 0x10001),
+                        (4, 1),
+                    ] {
+                        write(bus, host, output + offset, value);
+                    }
+                }
+                17 => write(bus, host, other + 4, 0),
+                90 => write(bus, host, base + 4, 0),
+                101 => write(bus, host, base + 4, 1),
+                _ => {}
+            }
+        });
+        assert_eq!(fired, [32, 80, 133, 181], "{name}");
+    }
+
+    #[test]
+    fn mali_pass_deadlines_survive_queue_writes() {
+        const BASE: u64 = 0xffe0_0000;
+        let make = || {
+            let mut d = Devices::empty();
+            d.mali_v61(fujimod_emulator_xp4_video::mali_v61::Options {
+                base: BASE,
+                irq: 138,
+                ticks: 10,
+                queues: 0x400000,
+                h264: None,
+                h265: false,
+                decode: true,
+                picture_ticks: 25,
+                go_state_change: false,
+                stop_state_change: false,
+            })
+            .unwrap();
+            d
+        };
+        let (fired, host) = exercise("xp4-mali-v61", make, 46, |bus, host, _| {
+            match host.now {
+                0 => {
+                    // Two-level translation for the seven queue pages.
+                    let entry = |page: u32| (page >> 10) | 3;
+                    write(bus, host, BASE + 0x204, entry(0x1000).into());
+                    host.ram[0x1004..0x1008].copy_from_slice(&entry(0x2000).to_le_bytes());
+                    for page in 0..7 {
+                        let at = 0x2000 + 4 * page;
+                        let physical = 0x3000 + 0x1000 * page as u32;
+                        host.ram[at..at + 4].copy_from_slice(&entry(physical).to_le_bytes());
+                    }
+                }
+                2 | 16 | 32 => write(bus, host, BASE + 0x220, 1),
+                5 => {
+                    // After the doorbell, post JOB and OUTPUT_FLUSH, an
+                    // end-of-stream buffer and an empty output frame.
+                    let mut post = |page: usize, words: &[u32]| {
+                        let mut at = page + 0x10;
+                        for word in words {
+                            host.ram[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                            at += 4;
+                        }
+                        host.ram[page + 2] = words.len() as u8;
+                    };
+                    post(0x3000, &[0x3f1, 1004]);
+                    let mut stream = [0; 11];
+                    stream[0] = 3002 | (40 << 16);
+                    stream[5] = 1;
+                    post(0x5000, &stream);
+                    let mut frame = [0; 19];
+                    frame[0] = 3001 | (72 << 16);
+                    post(0x7000, &frame);
+                }
+                14 | 39 => write(bus, host, BASE + 0x21c, 0),
+                _ => {}
+            }
+        });
+        // The picture outlasts the second pass and precedes the third.
+        assert_eq!(fired, [12, 26, 37, 42]);
+        assert_eq!(host.ram[0x4002], 2);
+        assert!(!host.levels[&(0, 138)]);
+    }
+
+    #[test]
+    fn byte_i2c_deadlines_follow_address_and_stop() {
+        use fujimod_emulator_xp4_io::i2c::{Peer, Profile, VirtualIdleReset};
+        let make = || {
+            let mut d = Devices::empty();
+            d.byte_i2c(crate::definition::ByteI2c {
+                node: None,
+                base: 0x1000,
+                irq: 150,
+                profile: Profile {
+                    reset: VirtualIdleReset {
+                        ccr: 0,
+                        adr: 0,
+                        csr: 0,
+                        fsr: 0,
+                    },
+                    byte_ticks: 7,
+                    stop_ticks: Some(4),
+                },
+                peer: Peer::Empty,
+            })
+            .unwrap();
+            d
+        };
+        let (fired, host) = exercise("byte-i2c", make, 20, |bus, host, _| {
+            let writes: &[(u64, u64)] = match host.now {
+                1 => &[(24, 3), (20, 8), (8, 0x2c), (4, 0x42)],
+                3 => &[(16, 0x60), (4, 0x52)],
+                12 => &[(4, 0x42)],
+                _ => &[],
+            };
+            for &(offset, byte) in writes {
+                bus.access(host, 0, 0, 0x1000 + offset, 1, Some(byte))
+                    .unwrap();
+            }
+        });
+        assert!(fired.ends_with(&[10, 16]), "{fired:?}");
+        assert!(!host.levels[&(0, 150)]);
+    }
+
+    #[test]
+    fn a_pad_driver_must_install_exactly_one_model() {
+        for count in [0, 2] {
+            let mut d = Devices::empty();
+            d.gpio(0xfff0c000, [0; 16], vec![], None).unwrap();
+            let result = d.with_pins(super::Driver, "missing GPIO", |d, _| {
+                for i in 0..count {
+                    let base = 0x1000 + i * 0x1000;
+                    d.register_banks(vec![(base, base + 0x1000)])?;
+                }
+                Ok(())
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                "a pad driver must install exactly one model"
+            );
+            assert!(d.pad_drivers.is_empty());
+        }
+    }
+
+    #[test]
+    fn gpio_includes_spi_pad_drivers_and_their_dma() {
+        use super::DmaController;
+        use fujimod_emulator_xp4_io::stabilizer_link::{Config, Pad, Select};
+        let mut d = Devices::empty();
+        d.gpio(0xfff0c000, [0; 16], vec![], None).unwrap();
+        d.stabilizer_link(Config {
+            base: 0xfff34000,
+            idle: false,
+            select: Select {
+                port: 12,
+                pin: 3,
+                active_high: false,
+            },
+            power: vec![Pad { port: 0, pin: 12 }],
+            reset: Pad { port: 12, pin: 6 },
+            ready: Pad { port: 0, pin: 4 },
+            boot_ticks: 10,
+            replies: Default::default(),
+            loader: None,
+        })
+        .unwrap();
+        d.standalone_dma(crate::definition::StandaloneDma {
+            irq_routes: (207..223).collect(),
+            reset_profile: DmaController::STANDALONE_RESET.into(),
+            timing_profile: DmaController::STANDALONE_TIMING.into(),
+        })
+        .unwrap();
+        let (graph, names) = d.into_graph().unwrap();
+        assert_eq!(
+            graph.nodes[names["masked-gpio"]].deadline_inputs,
+            Some(vec![1, 2])
+        );
+    }
+
+    #[test]
+    fn gpio_keeps_deadlines_until_a_pad_driver_or_input_changes() {
+        use crate::definition::{XppKeyLines, XppLens, XppShutter, XppStabilizer};
+        use fujimod_emulator_devices::parts::gpio::InputIrq;
+        use fujimod_emulator_devices::test_host::recording::RecordingHost;
+        use fujimod_emulator_ip::socionext::gpio::Gpio;
+        use fujimod_emulator_xpp::lens::LensLink;
+        use fujimod_emulator_xpp::resets::ExternalLines;
+
+        let mut devices = Devices::empty();
+        let base = 0xfff0_c000;
+        let routes = (0..3)
+            .map(|pin| InputIrq {
+                port: 0,
+                pin,
+                line: 90 + pin as u32,
+                active_high: true,
+            })
+            .collect();
+        devices.gpio(base, [0; 16], routes, None).unwrap();
+        let lines = ExternalLines::default();
+        devices
+            .xpp_lens(
+                XppLens {
+                    port: 0x1000,
+                    page: vec![0],
+                    replies: vec![],
+                    power: (2, 0, 0),
+                    ready: (0, 0),
+                    line: 0,
+                    contacts: vec![],
+                    ready_ticks: 3,
+                    release_ticks: 4,
+                    drive_ticks: 6,
+                    poll_ticks: 5,
+                },
+                &LensLink::new(0x1000).unwrap(),
+                lines.clone(),
+            )
+            .unwrap();
+        devices
+            .xpp_stabilizer(
+                XppStabilizer {
+                    port: 0x2000,
+                    replies: vec![],
+                    power: (2, 0, 1),
+                    ready: (0, 1),
+                    line: 1,
+                    ready_ticks: 4,
+                    release_ticks: 5,
+                    poll_ticks: 5,
+                },
+                &LensLink::new(0x2000).unwrap(),
+                lines.clone(),
+            )
+            .unwrap();
+        devices
+            .xpp_shutter(XppShutter {
+                mode: (1, 3),
+                motor: (0, 1),
+                sensors: vec![(0, 2)],
+                line: 3,
+                positions: vec![vec![false], vec![true]],
+                step_ticks: 7,
+                poll_ticks: 5,
+            })
+            .unwrap();
+        devices
+            .xpp_key_lines(
+                XppKeyLines {
+                    lines: vec![(4, 0, 2)],
+                    poll_ticks: 6,
+                },
+                lines,
+            )
+            .unwrap();
+        // A queued edge remains pending while other drivers change levels.
+        devices
+            .with_pins(super::pads::Access::BankInput, "missing GPIO", |_, pins| {
+                pins.lock().unwrap().drive_input(25, 0, 2, true)
+            })
+            .unwrap();
+        let (graph, names) = devices.into_graph().unwrap();
+        let gpio = names["masked-gpio"];
+        let shutter = names["xpp-shutter"];
+        assert_eq!(graph.nodes[shutter].deadline_inputs, Some(vec![]));
+        assert_eq!(graph.nodes[gpio].deadline_inputs, Some(vec![1, 2, 3]));
+        let mut kept = vec![None; graph.nodes.len()];
+        let mut bus = Bus::from_graph_one_bus(Mode::Strict, graph).unwrap();
+        let mut host = RecordingHost::default();
+        let mut edges = Vec::new();
+        for now in 0..40 {
+            host.now = now;
+            let before = host.irqs.len();
+            // Power the two ports, drive the shutter and then brake it.
+            for (tick, offset, value) in
+                [(2, 0x80, 0x30003), (3, 0x4c, 0x30001), (16, 0x4c, 0x30000)]
+            {
+                if now == tick {
+                    bus.access(&mut host, 0, 0, base + offset, 4, Some(value))
+                        .unwrap();
+                }
+            }
+            if now == 30 {
+                bus.device_mut::<Gpio>(gpio)
+                    .unwrap()
+                    .set_input(0, 2, false)
+                    .unwrap();
+                bus.inputs_changed(gpio).unwrap();
+            }
+            // A peer event can wake and settle GPIO in the same bus pass.
+            loop {
+                for (id, at) in bus.changed_deadlines(now) {
+                    kept[id] = at;
+                }
+                for id in [gpio, shutter] {
+                    assert_eq!(
+                        kept[id],
+                        bus.device_dyn(id).unwrap().next_deadline(now),
+                        "node {id} at {now}"
+                    );
+                }
+                let Some(due) = kept.iter().position(|at| at.is_some_and(|t| t <= now)) else {
+                    break;
+                };
+                bus.event(&mut host, due, None).unwrap();
+            }
+            for &(line, high) in &host.irqs[before..] {
+                if (90..=92).contains(&line) {
+                    edges.push((now, line, high));
+                }
+            }
+        }
+        assert_eq!(
+            edges,
+            [
+                (0, 90, true),
+                (0, 91, true),
+                (8, 90, false),
+                (9, 91, false),
+                (12, 90, true),
+                (12, 92, true),
+                (14, 91, true),
+                (19, 92, false),
+                (25, 92, true),
+                (30, 92, false),
+            ]
+        );
+    }
 
     #[test]
     fn models_become_graph_nodes_with_their_windows() {
@@ -3513,6 +4008,117 @@ mod graph_tests {
         assert_eq!(graph.at(0xfff10000).unwrap(), 0);
         assert_eq!(graph.at(0xfff32024).unwrap(), 1);
         assert!(graph.at(0xfff32028).is_err());
+    }
+
+    fn usb_devices() -> Devices {
+        let mut devices = Devices::empty();
+        devices
+            .usb(super::dwc3::Config {
+                base: 0xffb0_0000,
+                irq: 246,
+                command_ticks: 8,
+                transaction_ticks: 4,
+                speed: 0,
+            })
+            .unwrap();
+        devices
+            .usb_phy(fujimod_emulator_xp4_io::usb_phy::Config {
+                base: 0xffb2_3800,
+                initial: [0; 32],
+                parallel: 0,
+            })
+            .unwrap();
+        devices
+    }
+
+    #[test]
+    fn dwc3_keeps_the_first_command_or_host_input_tick() {
+        use super::{Connected, Dwc3};
+        let base = 0xffb0_0000;
+        let (fired, host) = exercise("dwc3", usb_devices, 40, |bus, host, id| {
+            let now = host.now;
+            match now {
+                2 => {
+                    // Start with an event ring and enable link and reset events.
+                    for (offset, value) in [
+                        (0xc400, 0x1000),
+                        (0xc408, 0x100),
+                        (0xc708, 7),
+                        (0xc704, 1 << 31),
+                    ] {
+                        bus.access(host, 0, 0, base + offset, 4, Some(value))
+                            .unwrap();
+                    }
+                }
+                4 | 12 | 20 => {
+                    // Connecting moves the deadline ahead of the run command.
+                    let usb = bus.device_mut::<Connected<Dwc3>>(id).unwrap();
+                    let mut device = usb.0.lock().unwrap();
+                    if now == 12 {
+                        device.bus_reset(now).unwrap();
+                    } else {
+                        device.link(now, now == 4).unwrap();
+                    }
+                    drop(device);
+                    bus.inputs_changed(id).unwrap();
+                }
+                6 => write(bus, host, 0xffb2_3800, 0x107a5),
+                27 => {
+                    bus.access(host, 0, 0, base + 0xc704, 4, Some(0)).unwrap();
+                }
+                _ => {}
+            }
+        });
+        assert_eq!(fired, [8, 10, 16, 24, 35]);
+        assert_eq!(host.ram[0x1000..0x1004], 0x201u32.to_le_bytes());
+    }
+
+    #[test]
+    fn a_peer_link_change_preempts_a_kept_dwc3_command() {
+        use super::{Arc, Dwc3, Mutex};
+        use fujimod_emulator_devices::{Cx, Device};
+
+        // Production drops the shared handle. Give it to a test-only cable
+        // to exercise the case where another node can move the queue head.
+        struct Cable(Arc<Mutex<Dwc3>>);
+        impl Device for Cable {
+            fn name(&self) -> &'static str {
+                "cable"
+            }
+            fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+                0
+            }
+            fn write(&mut self, cx: &mut Cx<'_>, _: u64, _: u8, value: u64) {
+                self.0.lock().unwrap().link(cx.now(), value != 0).unwrap();
+            }
+        }
+        let devices = usb_devices();
+        let cable = Cable(devices.usb.clone().unwrap());
+        let (mut graph, names) = devices.into_graph().unwrap();
+        let id = names["dwc3"];
+        let peer = graph.register(0x1000, 4, Box::new(cable)).unwrap();
+        graph.nodes[id].native_dependencies.push(peer);
+        graph.nodes[id].deadline_inputs.as_mut().unwrap().push(peer);
+        let mut bus = Bus::from_graph_one_bus(Mode::Strict, graph).unwrap();
+        let mut host = TestHost::new();
+        write(&mut bus, &mut host, 0xffb0_c704, 1 << 31);
+        for now in 0..6 {
+            host.now = now;
+            if now == 1 {
+                write(&mut bus, &mut host, 0x1000, 1);
+            }
+            bus.access(&mut host, 0, 0, 0xffb2_3800, 4, None).unwrap();
+            let updates: Vec<_> = bus.changed_deadlines(now).collect();
+            let expected = if (1..5).contains(&now) { 5 } else { 8 };
+            assert!(
+                updates.contains(&(id, Some(expected))),
+                "{now}: {updates:?}"
+            );
+            assert_eq!(
+                bus.device_dyn(id).unwrap().next_deadline(now),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
@@ -3539,6 +4145,35 @@ mod graph_tests {
         assert_eq!(graph.nodes[0].native_dependencies, vec![1, 2]);
         assert!(graph.nodes[1].native_dependencies.is_empty());
         assert_eq!(graph.nodes[2].native_dependencies, vec![0, 1]);
+    }
+
+    #[test]
+    fn usb_phy_keeps_no_deadline_through_a_write_strobe() {
+        let base = 0xffb2_3800;
+        let (fired, host) = exercise("xp4-usb-phy", usb_devices, 32, |bus, host, id| {
+            let now = host.now;
+            // An actual command is pending on the adjacent controller.
+            if now == 1 {
+                write(bus, host, 0xffb0_c704, 1 << 31);
+            }
+            assert_eq!(bus.device_dyn(id).unwrap().next_deadline(now), None);
+            if let Some((offset, value)) = match now {
+                2 | 18 => Some((0, 0x7a5)),
+                6 => Some((0, 0x107a5)),
+                10 => Some((4, 0x70)),
+                24 => Some((0, 0x800)),
+                _ => None,
+            } {
+                bus.access(host, 0, 0, base + offset, 4, Some(value))
+                    .unwrap();
+            }
+            if now % 4 == 3 {
+                let data = bus.access(host, 0, 0, base + 0x400, 4, None).unwrap();
+                assert_eq!(data, if (6..24).contains(&now) { 0xa5 } else { 0 });
+            }
+        });
+        assert!(fired.is_empty());
+        assert!(host.irqs.is_empty());
     }
 
     #[test]

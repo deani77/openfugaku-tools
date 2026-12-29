@@ -677,3 +677,29 @@ hold_test! {
         }
     }
 }
+
+hold_test! {
+    // A core asleep after one start still has a distant pair. Peers can
+    // hold without it, then an interrupt brings it back into the test.
+    fn hold_attempts_match_full_scans_across_sleep_and_wake() {
+        let mut sleeper = vec![WFI];
+        sleeper.extend(counting(350));
+        let code = [
+            (IRQS_ON, sleeper),
+            (IRQS_MASKED, counting(280)),
+            (IRQS_MASKED, counting(180)),
+        ];
+        let run = |reference| {
+            let mut b = board("dynarmic", &programs(&code), &[(411, Drive::Pulse)]);
+            b.reference_turns = reference;
+            let mut trace = Vec::new();
+            for end in [700, 1900, 4000, 8400, 13000, 17000] {
+                run_to(&mut b, end, u64::MAX);
+                trace.push((everything(&b), b.loop_statistics().unwrap()));
+            }
+            assert!(held(&b) > 0);
+            trace
+        };
+        assert_eq!(run(false), run(true));
+    }
+}

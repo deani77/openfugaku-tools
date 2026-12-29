@@ -1,6 +1,25 @@
 //! Explicit XP4 processor, wiring and external input selection.
 use super::*;
+use fujimod_emulator_cpu::code::TranslatedCodeMegabytes;
 use serde::Deserialize;
+
+// Only omission selects the default. Reject even explicit null on either backend.
+fn translated_code_megabytes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TranslatedCodeMegabytes>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let size = value
+        .as_u64()
+        .and_then(TranslatedCodeMegabytes::new)
+        .ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "translated_code_megabytes = {value}: expected an integer in {}..={} MiB",
+                TranslatedCodeMegabytes::MIN,
+                TranslatedCodeMegabytes::MAX
+            ))
+        })?;
+    Ok(Some(size))
+}
 
 fn instruction_rate() -> (u64, u64) {
     (1, 1)
@@ -31,6 +50,9 @@ pub struct Definition {
     /// Explicit ARM backend for a session built directly from this definition.
     #[serde(default)]
     pub cpu_backend: Option<fujimod_catalog_configuration::RunCpuBackend>,
+    /// Per-core Dynarmic host code store in MiB. Validated but unused on Unicorn.
+    #[serde(default, deserialize_with = "translated_code_megabytes")]
+    pub translated_code_megabytes: Option<TranslatedCodeMegabytes>,
     /// Optional fixed-window size in ticks for parallel interactive execution.
     #[serde(default)]
     pub parallel_windows: Option<u64>,

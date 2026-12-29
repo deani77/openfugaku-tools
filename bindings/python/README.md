@@ -37,6 +37,13 @@ Dynarmic when available. Discovery and definitions that declare Unicorn
 coherence ranges choose Unicorn. Set `cpu_backend` in the definition options
 to select a backend explicitly.
 
+In `Xp4Definition.options`, `translated_code_megabytes` sets the host memory
+Dynarmic can use for translated code per Cortex-A7 core. Use an integer from
+8 through 128 MiB. Omit it to keep Dynarmic's default of 128 MiB per core.
+Smaller stores save host memory but can spend more CPU time translating
+code again. The size never changes emulated behavior. Unicorn validates
+the option and ignores it.
+
 ## Native execution
 
 Use `board.run_report()` to read the board's wall and guest

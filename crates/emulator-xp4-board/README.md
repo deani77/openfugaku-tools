@@ -9,6 +9,12 @@ maintenance is delivered to participating peers before another processor runs.
 A failed delivery remains sticky; public mutations cannot bypass it. Diagnostic
 snapshots expose accepted events and peer outcomes without advancing execution.
 
+The optional `translated_code_megabytes` field sets the size of each Cortex-A7
+core's Dynarmic code store in MiB. It accepts integers from 8 through 128.
+Omission keeps Dynarmic's default of 128 MiB per core. Smaller stores trade
+host memory for more frequent re-translation without changing emulated
+behavior. Unicorn validates the field but does not use it.
+
 Optional devices are explicit constructor inputs. Initial GIC registers are
 validated against the modeled interface; immutable NOR prefixes retain a
 read/execute-only canonical allocation. A connected byte I2C controller takes

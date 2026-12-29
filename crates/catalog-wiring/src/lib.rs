@@ -639,6 +639,14 @@ impl Resolver<'_> {
             (None, _) => {}
         }
         let hardware = hardware.ok_or("Body has no hardware for its lens")?;
+        if self.selection.body.soc_id == "xpp"
+            && hardware
+                .reset_inputs
+                .as_ref()
+                .is_some_and(|inputs| inputs.lens.is_some())
+        {
+            return Ok("lens".into());
+        }
         // XP4 nodes are named by their device model, and its SPI controller
         // for the lens mount is the one named after the mount's SoC block.
         if let Some(mount) = &hardware.xp4_lens_mount {
@@ -1414,7 +1422,10 @@ pub fn analog_key(selection: &ResolvedSelection, name: &str) -> Result<Option<An
         .flat_map(|(_, wires)| wires)
         .filter(|wire| !matches!(wire.kind, WireKind::AdcConjunction { .. }))
         .flat_map(|wire| wire.kind.analog_terms())
-        .filter(|(other, _)| other == channel)
+        // Another key's self-active band only counts while that key is held.
+        .filter(|(other, interval)| {
+            other == channel && !matches!(interval.condition(), Some(AdcCondition::SelfActive))
+        })
         .map(|(_, interval)| interval.clone())
         .collect();
     Ok(Some(AnalogKey {
@@ -1606,6 +1617,37 @@ mod tests {
     use fujimod_catalog::reference::ReferenceCatalog;
 
     #[test]
+    fn xt20_ring_covers_the_registered_prime() {
+        let catalog = ReferenceCatalog::bundled().unwrap();
+        let selection = catalog.resolve_firmware("xt20-211").unwrap();
+        let located = super::locate(&selection).unwrap();
+        let ring = located
+            .controls
+            .iter()
+            .find(|c| c.id == "aperture_ring")
+            .unwrap();
+        assert_eq!(ring.unavailable, None);
+        assert_eq!(ring.positions.len(), 21);
+        let mut stops: Vec<_> = ring
+            .input
+            .values()
+            .flatten()
+            .map(|wire| match &wire.kind {
+                super::WireKind::LensApertureRing { node, value } if node == "lens" => *value,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        stops.sort_unstable();
+        assert_eq!(
+            stops,
+            [
+                0, 17, 20, 22, 25, 28, 32, 35, 40, 45, 50, 56, 64, 71, 80, 90, 100, 110, 130, 140,
+                160
+            ]
+        );
+    }
+
+    #[test]
     fn every_x_mount_body_resolves_its_aperture_ring_to_the_lens_node() {
         let catalog = ReferenceCatalog::bundled().unwrap();
         for (firmware, node) in [
@@ -1785,6 +1827,49 @@ mod tests {
         // Keys of an ordinary ladder have no shifts.
         let up = super::analog_key(&selection, "UP").unwrap().unwrap();
         assert!(up.shifted.is_empty());
+        // A held key's self-active band is not a level that presses it, so
+        // the lever's positions are not hidden behind it.
+        for name in ["RL_AUTO", "RL_MANUAL"] {
+            let lever = super::analog_key(&selection, name).unwrap().unwrap();
+            assert!(
+                lever.others.iter().all(|interval| !matches!(
+                    interval.condition(),
+                    Some(fujimod_catalog_controls::AdcCondition::SelfActive)
+                )),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn xt10_auto_lever_channel_keys_resolve_one_band_per_lever_position() {
+        let selection = ReferenceCatalog::bundled()
+            .unwrap()
+            .resolve_firmware("xt10-131")
+            .unwrap();
+        for (name, manual, auto) in [
+            ("AE-LOCK", (0x375e, 0x375c), (0x3772, 0x3770)),
+            ("AF-LOCK", (0x3762, 0x3760), (0x3776, 0x3774)),
+            ("KEY_FUNCTION3", (0x3766, 0x3764), (0x377a, 0x3778)),
+            ("KEY_CMD2_PUSH", (0x375a, 0x3758), (0x376e, 0x376c)),
+        ] {
+            let key = super::analog_key(&selection, name).unwrap().unwrap();
+            assert_eq!(key.channel, 9, "{name}");
+            let pairs: Vec<_> = key
+                .shifted
+                .iter()
+                .map(|shift| (super::bounds(&shift.band), super::bounds(&shift.rest)))
+                .collect();
+            // Rests: the lever's two bands with no key pressed.
+            assert_eq!(
+                pairs,
+                [
+                    ((true, manual.0, manual.1), (true, 0x3756, 0x3754)),
+                    ((true, auto.0, auto.1), (true, 0x376a, 0x3768)),
+                ],
+                "{name}"
+            );
+        }
     }
 
     #[test]

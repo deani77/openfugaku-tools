@@ -77,6 +77,7 @@
 //! its registers point at is converted to RGBA and published to one host
 //! scanout (the X-T20 2.11 playback display engine 0xfffd5000).
 use fujimod_catalog_configuration::RegisterJobCompletion;
+use fujimod_emulator_devices::bus::ReadValidity;
 use fujimod_emulator_devices::graphics::scanout::Frame;
 use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
@@ -1347,6 +1348,17 @@ impl Block {
         ((1..=4).contains(&size) && offset % width == 0 && offset.checked_add(width)? <= self.size)
             .then_some(offset)
     }
+    /// What a read of `size` bytes returns from the state as it stands, or
+    /// None for an access outside the block.
+    fn read_value(&self, address: u64, size: u8) -> Option<u64> {
+        let offset = self.access_offset(address, size)?;
+        if size == 4 {
+            return Some(u64::from(self.read_word(offset)));
+        }
+        let shift = (offset & 3) * 8;
+        let width = u32::from(size) * 8;
+        Some((u64::from(self.read_word(offset & !3)) >> shift) & ((1u64 << width) - 1))
+    }
     /// The four-byte word at a four-byte-aligned offset, with its fixed, idle
     /// and frame-stop bits applied.
     fn read_word(&self, offset: u64) -> u32 {
@@ -1466,16 +1478,29 @@ impl Device for Block {
         "xpp-register-block"
     }
     fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
-        let Some(offset) = self.access_offset(address, size) else {
-            cx.unmodeled();
-            return 0;
-        };
-        if size == 4 {
-            return u64::from(self.read_word(offset));
+        match self.read_value(address, size) {
+            Some(value) => value,
+            None => {
+                cx.unmodeled();
+                0
+            }
         }
-        let shift = (offset & 3) * 8;
-        let width = u32::from(size) * 8;
-        (u64::from(self.read_word(offset & !3)) >> shift) & ((1u64 << width) - 1)
+    }
+    fn projected_value_until(&self, address: u64, size: u8) -> Option<ReadValidity> {
+        // A read returns a function of the stored words, the status and
+        // whether a job or frame is due. Only a write or `advance` at the
+        // due tick changes those; a read never does.
+        self.access_offset(address, size).map(|_| ReadValidity {
+            before: self.state.due.unwrap_or(u64::MAX),
+            countdown_expiry: None,
+        })
+    }
+    fn read_without_advance(&self, address: u64, size: u8, now: u64) -> Option<u64> {
+        // At or after the due tick the job or frame finishes first.
+        if self.state.due.is_some_and(|at| at <= now) {
+            return None;
+        }
+        self.read_value(address, size)
     }
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
         if size != 4 {
@@ -1928,6 +1953,125 @@ mod tests {
         );
     }
 
+    /// At every tick of a block with frames and of a block with a job, and
+    /// for every word and sub-word of the window: a read without advancing
+    /// either declines or returns what advancing and reading returns, and
+    /// then that changed nothing.
+    #[test]
+    fn a_read_without_advancing_is_the_advancing_read() {
+        use fujimod_emulator_devices::test_host::advance;
+        let frames = Frames {
+            start: (0xc8, 1 << 28),
+            stopped: (0xd8, 0x100),
+            irq: 107,
+            period: 10,
+        };
+        let job = Job {
+            start: (0, 1),
+            status: Some((0x3c, 1)),
+            stop: None,
+            irq: 132,
+            ticks: 12,
+        };
+        let framed = || Block::new(BASE, 0x100, vec![(0, 1)], Some(frames)).unwrap();
+        let jobbed = || {
+            Block::new(BASE, 0x100, vec![(0, 1 << 28), (0x3c, 1 << 20)], None)
+                .unwrap()
+                .with_job(job)
+                .unwrap()
+        };
+        let makes: [(&dyn Fn() -> Block, &[(u64, u64, u32)]); 2] = [
+            (
+                &framed,
+                &[
+                    (3, 0xc8, 1 << 28 | 1 << 24),
+                    (5, 0xd8, 0x101),
+                    (6, 0x40, 0x1234_5678),
+                    (33, 0xc8, 1 << 24),
+                    (41, 0xc8, 1 << 28),
+                ],
+            ),
+            (
+                &jobbed,
+                &[
+                    (2, 0, 0x1280_0021),
+                    (20, 0x3c, 1),
+                    (22, 0, 0x0280_0020),
+                    (30, 0, 0x1280_0021),
+                    (31, 0x44, 0xa5a5_0000),
+                ],
+            ),
+        ];
+        for (make, script) in makes {
+            let mut unit = make();
+            let mut h = TestHost::new();
+            let (mut accepted, mut declined) = (0, 0);
+            for now in 0..60u64 {
+                advance(&mut unit, &mut h, now);
+                for &(at, offset, value) in script {
+                    if at == now {
+                        write(&mut unit, &mut h, BASE + offset, value);
+                    }
+                }
+                let saved = unit.save();
+                let due = unit.state.due;
+                for at in now..now + 15 {
+                    for offset in (0..0x108).chain([0xfffu64]) {
+                        for size in [1u8, 2, 4] {
+                            let address = BASE + offset;
+                            let quiet = unit.read_without_advance(address, size, at);
+                            let validity = unit.projected_value_until(address, size);
+                            let mut probe = make();
+                            probe.restore(&saved).unwrap();
+                            let mut ph = TestHost::new();
+                            advance(&mut probe, &mut ph, at);
+                            let (value, refused) = {
+                                let mut cx = ph.cx();
+                                let value = probe.read(&mut cx, address, size);
+                                (value, cx.refusal().is_some())
+                            };
+                            // The frame completes even though this stored word stays put.
+                            if unit.frames.is_some() && now == 19 && offset == 0x40 && size == 4 {
+                                assert_eq!(due, Some(20));
+                                assert_eq!(value, 0x1234_5678);
+                                assert_eq!(quiet, (at < 20).then_some(value));
+                            }
+                            if due.is_some_and(|tick| at >= tick) {
+                                assert_eq!(quiet, None, "pending at {due:?}, probe at {at}");
+                            }
+                            match quiet {
+                                Some(quiet) => {
+                                    accepted += 1;
+                                    assert!(!refused, "{now} {at} {offset:#x} {size}");
+                                    assert_eq!(quiet, value, "{now} {at} {offset:#x} {size}");
+                                    assert_eq!(probe.save(), saved, "{now} {at} {offset:#x}");
+                                    assert!(ph.irqs.is_empty() && ph.levels.is_empty());
+                                    let validity = validity.unwrap();
+                                    assert_eq!(validity.before, due.unwrap_or(u64::MAX));
+                                    assert_eq!(validity.countdown_expiry, None);
+                                }
+                                None => {
+                                    declined += 1;
+                                    assert!(
+                                        refused || due.is_some_and(|tick| at >= tick),
+                                        "{now} {at} {offset:#x} {size}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(unit.save(), saved);
+            }
+            assert!(
+                accepted > 100_000 && declined > 10_000,
+                "{accepted} {declined}"
+            );
+            // The walk went through finished frames or jobs.
+            assert!(unit.state.frames + unit.state.jobs >= 2);
+        }
+    }
+
     #[test]
     fn a_reset_that_rewrites_the_control_word_starts_no_job() {
         // X-T20 2.11: 0x1558e90 clears bit 28 of +0x00 and keeps the other
@@ -2310,8 +2454,8 @@ mod tests {
             unit.scaled_film_light([1000, 2000, 16383]),
             [1000, 2000, 16383]
         );
-        // Twice the reference doubles it, clamped to the 14-bit range.
-        value.store(2 * 1566, Ordering::Relaxed);
+        // Halving the distance to 4096 doubles it, clamped to the 14-bit range.
+        value.store(2831, Ordering::Relaxed);
         assert_eq!(
             unit.scaled_film_light([1000, 2000, 16383]),
             [2000, 4000, 16383]
@@ -2340,7 +2484,7 @@ mod tests {
         };
         light.store(LIGHT_UNIT, Ordering::Relaxed);
         let declared = frame(&mut unit, &mut h, 10);
-        value.store(2 * 1566, Ordering::Relaxed);
+        value.store(2831, Ordering::Relaxed);
         let brighter = frame(&mut unit, &mut h, 20);
         assert!(brighter > declared, "{brighter} vs {declared}");
         value.store(crate::statistics::UNPUBLISHED, Ordering::Relaxed);

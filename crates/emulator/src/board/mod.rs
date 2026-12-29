@@ -135,6 +135,19 @@ fn engine_run_boundary(
     until: Option<u64>,
     lag: u64,
 ) -> Result<fujimod_perf::EngineEndReason, String> {
+    engine_run_limits(timeline, instruction_limit, until, lag).map(|(reason, _)| reason)
+}
+
+/// The same queue head and clock cap determine attribution and room.
+/// Converting ticks to entries and adding lag are monotone, including
+/// saturation, so the smaller converted cap is Timeline's processor cap.
+#[inline]
+fn engine_run_limits(
+    timeline: &Timeline,
+    instruction_limit: u64,
+    until: Option<u64>,
+    lag: u64,
+) -> Result<(fujimod_perf::EngineEndReason, u64), String> {
     use fujimod_perf::EngineEndReason;
 
     let ratio = timeline.ratio();
@@ -158,19 +171,26 @@ fn engine_run_boundary(
         .transpose()?
         .unwrap_or(u64::MAX);
 
-    if event_budget <= instruction_limit && event_budget <= until_budget {
-        return Ok(match event.map(|event| event.target) {
+    // An absent limit competes as MAX for attribution. When both
+    // are absent the actual room still ends at the last possible tick.
+    let room = if event.is_none() && until.is_none() {
+        ratio.budget(now, phase, u64::MAX)?.saturating_add(lag)
+    } else {
+        event_budget.min(until_budget)
+    };
+    let reason = if event_budget <= instruction_limit && event_budget <= until_budget {
+        match event.map(|event| event.target) {
             Some(Target::DeviceEvent(_) | Target::DeviceDeadline(_) | Target::DomainEvent) => {
                 EngineEndReason::DeviceDeadline
             }
             _ => EngineEndReason::OtherExit,
-        });
-    }
-    if instruction_limit <= until_budget {
-        Ok(EngineEndReason::QuantumOrInstructionBudget)
+        }
+    } else if instruction_limit <= until_budget {
+        EngineEndReason::QuantumOrInstructionBudget
     } else {
-        Ok(EngineEndReason::OtherExit)
-    }
+        EngineEndReason::OtherExit
+    };
+    Ok((reason, room.min(instruction_limit)))
 }
 
 fn engine_end_reason(
@@ -413,6 +433,12 @@ struct State {
 /// change clears this record; while it stands, both calls would recompute the
 /// values already stored, so the observer skips them.
 struct Settled {
+    /// One ordered slice started with settled GIC outputs. MMIO, device
+    /// events, system accesses and hints all clear this before changing
+    /// inputs, including waits that an unchanged high pin can end.
+    quiet_turn: bool,
+    #[cfg(test)]
+    quiet_boundaries: u64,
     /// The last full pin push left every value as it found it, so repeating
     /// it at the same timer outputs changes nothing.
     pass: bool,
@@ -434,6 +460,9 @@ struct Settled {
 impl Settled {
     fn new() -> Self {
         Self {
+            quiet_turn: false,
+            #[cfg(test)]
+            quiet_boundaries: 0,
             pass: false,
             armed: false,
             until: 0,
@@ -449,6 +478,7 @@ impl Settled {
     }
     #[inline]
     fn clear(&mut self) {
+        self.quiet_turn = false;
         self.pass = false;
         self.armed = false;
         self.idle = None;
@@ -671,6 +701,9 @@ pub struct Board {
     /// Per core: its board store hook is installed only while it has work,
     /// and the installed hook.
     store_hooks_on_demand: Vec<Option<Option<HookId>>>,
+    /// Per core, the spin-watch input of a reusable store-hook decision.
+    /// Discarded on entry to execute, including after a pause or restore.
+    store_hook_spin: Vec<Option<bool>>,
     /// Host-only: how often an on-demand store hook was installed.
     store_hook_installs: Cell<u64>,
     /// Native MMIO maps as (core, address, bytes, physical base).
@@ -685,6 +718,8 @@ pub struct Board {
     interactive_windows: Cell<u64>,
     interactive_host_duration_ns: Cell<u128>,
     ordered_slices: RefCell<Vec<observation::OrderedSlices>>,
+    #[cfg(test)]
+    reference_turns: bool,
     next_core: Cell<usize>,
     slice_left: Cell<usize>,
     quantum: Cell<Option<usize>>,
@@ -1240,6 +1275,7 @@ impl Board {
             block_execution: Cell::new(false),
             poll_loops: Cell::new(true),
             store_hooks_on_demand: vec![None; n],
+            store_hook_spin: vec![None; n],
             store_hook_installs: Cell::new(0),
             mmio: vec![],
             m4_engine_reads: vec![],
@@ -1251,6 +1287,8 @@ impl Board {
             )),
             interactive_windows: Cell::new(0),
             ordered_slices: RefCell::new(vec![Default::default(); n]),
+            #[cfg(test)]
+            reference_turns: false,
             interactive_host_duration_ns: Cell::new(0),
             next_core: Cell::new(0),
             slice_left: Cell::new(0),
@@ -2277,6 +2315,30 @@ impl Board {
         pause_after: Option<u64>,
         quantum: usize,
     ) -> Result<(), String> {
+        // Model, controller wiring and policy are immutable during a run.
+        // Compile the same loop without Interactive and M-profile dispatch
+        // when none of those branches can be taken. Check again after any
+        // host intervention, including a keyframe restore.
+        let exact_a7 = {
+            let s = self.state.borrow();
+            s.execution_policy == ExecutionPolicy::Exact
+                && s.mprofile.iter().all(Option::is_none)
+                && self.cpus.iter().all(|cpu| cpu.model() == Model::CortexA7)
+        };
+        if exact_a7 {
+            self.execute_turns::<true>(until, instruction_limit, pause_after, quantum)
+        } else {
+            self.execute_turns::<false>(until, instruction_limit, pause_after, quantum)
+        }
+    }
+
+    fn execute_turns<const EXACT_A7: bool>(
+        &mut self,
+        until: Option<u64>,
+        instruction_limit: Option<u64>,
+        pause_after: Option<u64>,
+        quantum: usize,
+    ) -> Result<(), String> {
         if self.is_powered_off() {
             return Err("cannot run an unpowered board".into());
         }
@@ -2288,6 +2350,13 @@ impl Board {
             return Err("processor quantum is fixed for a board run".into());
         }
         self.quantum.set(Some(quantum));
+        // Controller wiring is fixed until execute returns.
+        let only_gic_wired = |s: &State| {
+            s.core_interrupts.iter().all(Option::is_none)
+                && s.aprofile.iter().all(Option::is_none)
+                && s.mprofile.iter().all(Option::is_none)
+        };
+        let gic_only = only_gic_wired(&self.state.borrow());
         if !self.state.borrow().bus.has_host_requests()
             && self
                 .state
@@ -2300,6 +2369,14 @@ impl Board {
         }
         self.state.borrow_mut().code_run = RunCode::Unknown;
         self.state.borrow_mut().clock_limit = until;
+        // Only continuation_begin arms a watch, and continuation_end clears
+        // its stops even when it retains the hooks. Both require the stopped
+        // board. While armed, read the shared flag at both original boundaries.
+        let watching = self.continuation.as_ref().is_some_and(|watch| watch.active);
+        let continuation_fired = |s: &State| {
+            debug_assert!(watching || !continuation::fired(&s.continuation));
+            watching && continuation::fired(&s.continuation)
+        };
         {
             let state = self.state.borrow();
             for (cpu, profile) in self.cpus.iter().zip(&state.armv7a) {
@@ -2318,13 +2395,57 @@ impl Board {
                 }
             }
         }
+        self.store_hook_spin.fill(None);
         if self.execution_policy() != ExecutionPolicy::Exact {
             // Concurrent windows do not pass the per-slice check.
             for core in 0..self.cpus.len() {
                 self.sync_store_hook(core)?;
             }
         }
+        // Guest-clock support follows backend wiring (including parallel
+        // RAM), fixed during execute. Cache only the recipients, never their
+        // clocks: even a parked core's position can change on a peer's turn.
+        let clock_recipients = |board: &Self| {
+            board
+                .cpus
+                .iter()
+                .enumerate()
+                .filter_map(|(core, cpu)| cpu.features().guest_clock.then_some(core))
+                .collect::<Vec<_>>()
+        };
+        let clocked_cores = clock_recipients(self);
+        // Only ArmV8A can start a spin. A restored debt can outlive a
+        // hold, so check it separately before bypassing spin service.
+        // Models are fixed and restore requires a stopped board.
+        // Only spin_serve consumes spin_watch.written, to wake held
+        // spins. With none held and none possible, taking it has no effect.
+        let a7_cluster = self.cpus.iter().all(|cpu| cpu.model() == Model::CortexA7);
+        #[cfg(test)]
+        let a7_cluster = a7_cluster && !self.reference_turns;
+        let skip_spins = a7_cluster && {
+            let s = self.state.borrow();
+            !s.spins.any_held() && s.spins.debt().iter().all(|&owed| owed == 0)
+        };
+        // Entry points can be removed during execution, but installed
+        // only by the host. Fall back to the live test if any exist now.
+        let plain_a7 = a7_cluster && self.state.borrow().entry_points.iter().all(Vec::is_empty);
         self.idle_stopped.set(false);
+        // Poll admission, loop windows and code observers depend on
+        // wiring, mode and host watches. Require every core to qualify:
+        // the host cannot install a new observer or change policy until
+        // execute returns. Only ArmV8A can introduce a new held spin.
+        let plain_slices = {
+            let s = self.state.borrow();
+            s.execution_policy == ExecutionPolicy::Exact
+                && s.domain.is_none()
+                && s.loop_window()
+                && !s.spins.any_held()
+                && self.cpus.iter().enumerate().all(|(core, cpu)| {
+                    cpu.model() == Model::CortexA7
+                        && !s.tracks_code(core)
+                        && self.may_skip_polls(core)
+                })
+        };
         let mut idle_mark = None;
         let mut completed_slice = None;
         // An interactive turn ends at the processor's next exit, but only once
@@ -2333,7 +2454,65 @@ impl Board {
         // turn to resume, so stopping and resuming never changes the order.
         let mut ended_turn = None;
         let mut next_progress = 0;
+        // Only M-profile and A-profile timers can arm processor deadlines.
+        // Their wiring and checkpoint restores can change between execute
+        // calls only. Include any restored deadlines so we still cancel them.
+        let has_processor_timers = |s: &State| {
+            s.mprofile.iter().any(Option::is_some) || s.aprofile.iter().any(Option::is_some)
+        };
+        let needs_deadline_scan = |s: &State| {
+            has_processor_timers(s) || s.processor_deadlines.iter().any(Option::is_some)
+        };
+        let check_processor_deadlines = needs_deadline_scan(&self.state.borrow());
+        // Recheck wiring and force a full boundary on entry, including
+        // after restore. Only reuse outputs the controller guarantees stable.
+        let reuse_boundary = {
+            let mut s = self.state.borrow_mut();
+            s.settled.quiet_turn = false;
+            gic_only
+                && !check_processor_deadlines
+                && s.execution_policy == ExecutionPolicy::Exact
+                && s.parallel.is_none()
+                && s.domain.is_none()
+                && s.gic_guest_accessed.is_none()
+                && s.armv7a.iter().all(Option::is_some)
+                && s.interrupts
+                    .as_ref()
+                    .is_none_or(|g| g.gic.outputs_change_only_through_calls())
+        };
+        #[cfg(debug_assertions)]
+        let restored_only =
+            check_processor_deadlines && !has_processor_timers(&self.state.borrow());
+        #[cfg(debug_assertions)]
+        let code_tracking: Vec<_> = (0..self.cpus.len())
+            .map(|core| self.state.borrow().tracks_code(core))
+            .collect();
         loop {
+            #[cfg(debug_assertions)]
+            {
+                let s = self.state.borrow();
+                debug_assert_eq!(gic_only, only_gic_wired(&s));
+                debug_assert!(
+                    !EXACT_A7
+                        || (s.execution_policy == ExecutionPolicy::Exact
+                            && s.mprofile.iter().all(Option::is_none)
+                            && self.cpus.iter().all(|cpu| cpu.model() == Model::CortexA7))
+                );
+                // A restored deadline without a controller can disappear
+                // on the first scan. Keep that entry-time reason to scan.
+                debug_assert_eq!(
+                    check_processor_deadlines,
+                    needs_deadline_scan(&s) || restored_only
+                );
+                debug_assert_eq!(
+                    watching,
+                    self.continuation.as_ref().is_some_and(|watch| watch.active)
+                );
+                debug_assert_eq!(clocked_cores, clock_recipients(self));
+                for (core, &tracks) in code_tracking.iter().enumerate() {
+                    debug_assert_eq!(tracks, s.tracks_code(core));
+                }
+            }
             if self.watch_recorded.get() {
                 // Watch hooks change only while no processor is inside a slice.
                 let stopped = {
@@ -2356,19 +2535,44 @@ impl Board {
             }
             {
                 let mut s = self.state.borrow_mut();
-                s.apply_memory(&self.cpus)?;
-                s.relay_domain_links(&self.cpus)?;
-                s.refresh_processors()?;
-                s.park();
-                s.due(&self.cpus)?;
-                s.push_pins(&self.cpus)?;
-                s.refresh_domain_proxy()?;
-                if s.timeline
-                    .next_event()
-                    .is_some_and(|event| event.at <= s.timeline.now())
+                // The exit already applied pending decoder changes. Without
+                // a domain or processor timers only the live queue head can
+                // require service. Consume the flag even on idle/held turns.
+                if std::mem::take(&mut s.settled.quiet_turn)
+                    && !s.pins_dirty
+                    && s.timeline
+                        .next_event()
+                        .is_none_or(|e| e.at > s.timeline.now())
                 {
+                    #[cfg(debug_assertions)]
+                    s.assert_quiet_boundary();
+                    #[cfg(test)]
+                    {
+                        s.settled.quiet_boundaries += 1;
+                    }
+                    s.release_state_changed = false;
+                    s.park();
+                    s.settled.pass = true;
+                } else {
+                    s.apply_memory(&self.cpus)?;
+                    s.relay_domain_links(&self.cpus)?;
+                    if check_processor_deadlines {
+                        s.refresh_processors()?;
+                    } else {
+                        // The scan would find only unchanged None deadlines.
+                        s.release_state_changed = false;
+                    }
+                    s.park();
                     s.due(&self.cpus)?;
-                    s.push_pins(&self.cpus)?;
+                    s.push_wired_pins(&self.cpus, gic_only)?;
+                    s.refresh_domain_proxy()?;
+                    if s.timeline
+                        .next_event()
+                        .is_some_and(|event| event.at <= s.timeline.now())
+                    {
+                        s.due(&self.cpus)?;
+                        s.push_pins(&self.cpus)?;
+                    }
                 }
             }
             self.refresh_execute_in_place()?;
@@ -2376,15 +2580,13 @@ impl Board {
             // Clock inputs advance with each processor's own execution and
             // idle time, including for parked peers. Host counter inspection
             // never drives an update.
-            for (core, cpu) in self.cpus.iter().enumerate() {
-                if cpu.features().guest_clock {
-                    cpu.set_guest_clock(s.timeline.processor_clock(core)?)?;
-                }
+            for &core in &clocked_cores {
+                self.cpus[core].set_guest_clock(s.timeline.processor_clock(core)?)?;
             }
             if let Some(error) = s.error.take() {
                 return Err(error);
             }
-            if continuation::lock(&s.continuation).fired
+            if continuation_fired(&s)
                 || self.host_pause.get()
                 || self.isolated_core.get().is_some_and(|core| s.waiting[core])
             {
@@ -2393,7 +2595,7 @@ impl Board {
             let remaining = instruction_limit
                 .map(|limit| {
                     s.total_instructions().and_then(|n| {
-                        if s.execution_policy == ExecutionPolicy::Interactive {
+                        if !EXACT_A7 && s.execution_policy == ExecutionPolicy::Interactive {
                             Ok(limit.saturating_sub(n))
                         } else {
                             limit
@@ -2431,7 +2633,8 @@ impl Board {
             // A read watch's hooks reach board state from the thread that runs the load, so its
             // board runs neither fixed windows nor concurrent cohorts: one processor at a time.
             let concurrent = self.read_watch.is_none();
-            if s.execution_policy == ExecutionPolicy::Interactive
+            if !EXACT_A7
+                && s.execution_policy == ExecutionPolicy::Interactive
                 && let Some(widths) = self.parallel_window_ticks
                 && self.isolated_core.get().is_none()
                 && concurrent
@@ -2476,7 +2679,7 @@ impl Board {
                 )?;
                 continue;
             }
-            if s.execution_policy == ExecutionPolicy::Interactive {
+            if !EXACT_A7 && s.execution_policy == ExecutionPolicy::Interactive {
                 let mut cores: Vec<_> = (0..n)
                     .map(|offset| (self.next_core.get() + offset) % n)
                     .filter(|&core| s.released[core] && !s.waiting[core])
@@ -2605,21 +2808,27 @@ impl Board {
                 .get(core)
                 .copied()
                 .ok_or_else(|| format!("timeline has no processor {core}"))?;
-            let boundary = engine_run_boundary(&s.timeline, instruction_limit, until, lag)?;
+            let (boundary, room) = engine_run_limits(&s.timeline, instruction_limit, until, lag)?;
+            debug_assert_eq!(
+                room,
+                s.timeline
+                    .processor_budget(core, instruction_limit, until)?
+            );
             let budget = match resume {
                 Some((_, end)) => (end - s.instructions[core]).min(remaining) as usize,
-                None => s
-                    .timeline
-                    .processor_budget(core, instruction_limit, until)?
-                    as usize,
+                None => room as usize,
             };
             if budget == 0 {
                 return Err("scheduler made no progress at a device deadline".into());
             }
             // A processor held in a proven loop or spin, or owing the entries
             // of a walk out of one, has them accounted instead of run.
-            let turn = if s.register_loop_turn(&self.cpus, core, budget as u64)? {
+            let turn = if s.register_loops.holding()
+                && s.register_loop_turn(&self.cpus, core, budget as u64)?
+            {
                 spin_wait::Turn::Done
+            } else if skip_spins {
+                spin_wait::Turn::Run(budget as u64)
             } else {
                 s.spin_turn(&self.cpus, core, budget as u64)?
             };
@@ -2642,14 +2851,14 @@ impl Board {
             let timed = self.ordered_slices.borrow()[core].measures_next();
             let slice_started = timed.then(std::time::Instant::now);
             s.accounted[core] = 0;
-            if self.cpus[core].model() == fujimod_emulator_cpu::Model::CortexM4
-                && s.mprofile[core].is_none()
+            if !EXACT_A7 && self.cpus[core].model() == Model::CortexM4 && s.mprofile[core].is_none()
             {
                 return Err("M-profile processor requires its architectural controller".into());
             }
-            if s.mprofile[core]
-                .as_ref()
-                .is_some_and(|p| p.lock().needs_reset)
+            if !EXACT_A7
+                && s.mprofile[core]
+                    .as_ref()
+                    .is_some_and(|p| p.lock().needs_reset)
             {
                 s.settled.clear();
                 s.code_run = RunCode::Unknown;
@@ -2667,7 +2876,7 @@ impl Board {
                     .lock()
                     .reset(&*self.cpus[core])?;
             }
-            if s.mprofile[core].is_some() {
+            if !EXACT_A7 && s.mprofile[core].is_some() {
                 // Peer slices and untracked writes can change translated bytes.
                 // This path runs alone under either policy. Engines with a
                 // board shadow check code at their instruction/block observer.
@@ -2692,6 +2901,7 @@ impl Board {
             let pins_settled =
                 s.mprofile[core].is_some() && self.block_execution.get() && s.settled.pass;
             s.settled.clear();
+            s.settled.quiet_turn = reuse_boundary;
             if pins_settled {
                 // The scheduler just refreshed deadlines and pushed pins.
                 // Start this ordered slice with that fixed point, but make
@@ -2703,22 +2913,47 @@ impl Board {
             let entered = s.instructions[core];
             let mut run_start = entered;
             let irq_entries = s.armv7a_irq_entries(&*self.cpus[core], core);
-            s.mprofile_loops.begin_run(core, entered + budget as u64);
-            drop(s);
-            self.sync_store_hook(core)?;
-            let (blocks, _thumb_slice) = self.sync_block_mode(core, budget as u64)?;
-            self.sync_poll_loops(core, entered, budget as u64);
-            let cpu = &self.cpus[core];
-            // The exact budget ends at the first device/DMA/processor event
-            // or runnable-peer turn; those boundaries end the stable window.
-            // Serialized Interactive slices also run one processor at a time
-            // (`parallel.is_none()`), so no peer can mutate RAM during the slice.
-            let stable = {
+            if !EXACT_A7 {
+                s.mprofile_loops.begin_run(core, entered + budget as u64);
+            }
+            // Only configure_mprofile installs block state or a code shadow,
+            // and neither can appear during a slice. Without them there is
+            // nothing to arm, resynchronize on a stop, or settle at exit.
+            let tracks_code = !plain_slices && s.tracks_code(core);
+            // The first slice still wires the hook. Reuse only a completed
+            // decision for a CPU still reporting its own writes. The cache
+            // is cleared above on every host entry, including restores.
+            let ready = plain_slices
+                && (self.store_hooks_on_demand[core].is_none()
+                    || (self.store_hook_spin[core] == Some(false)
+                        && self.cpus[core].reports_exclusive_writes()));
+            let (blocks, _thumb_slice, stable) = if ready {
+                debug_assert!(s.loop_window() && !s.spins.any_held());
+                s.begin_polls(core, entered, budget as u64, true);
+                drop(s);
+                debug_assert!(self.may_skip_polls(core));
+                (false, None, true)
+            } else {
+                drop(s);
+                self.sync_store_hook(core)?;
+                let (blocks, thumb) = if tracks_code {
+                    self.sync_block_mode(core, budget as u64)?
+                } else {
+                    (false, None)
+                };
+                self.sync_poll_loops(core, entered, budget as u64);
                 let state = self.state.borrow();
-                (state.loop_window() || (state.parallel.is_none() && state.bus.loop_window()))
+                // Serialized Interactive slices also run one processor at a time
+                // (`parallel.is_none()`), so no peer can mutate RAM during the slice.
+                let stable = (state.loop_window()
+                    || (state.parallel.is_none() && state.bus.loop_window()))
                     && state.entry_points[core].is_empty()
-                    && !state.memory.watching_writes()
+                    && !state.memory.watching_writes();
+                (blocks, thumb, stable)
             };
+            let cpu = &self.cpus[core];
+            // The exact budget still bounds every window, and Dynarmic
+            // consumes the setting and its clock anchor on every run.
             cpu.set_loop_window(stable)?;
             // After a store-exclusive succeeds, a serialized slice would let the
             // core that took a lock run on for the rest of its quantum and change
@@ -2726,15 +2961,14 @@ impl Board {
             // Interactive runs hand the turn to the next runnable core when a run
             // ends early; exact runs keep their fixed slice boundaries, except
             // that an SEV that wakes a peer ends the slice.
-            let interactive = self.state.borrow().execution_policy == ExecutionPolicy::Interactive;
+            let interactive =
+                !ready && self.state.borrow().execution_policy == ExecutionPolicy::Interactive;
             cpu.set_exclusive_store_yield(peer && interactive)?;
             if cpu.supports_projected_device_reads() {
                 let anchor = self.state.borrow().device_read_anchor(core);
                 cpu.set_device_read_anchor(anchor);
             }
-            if cpu.model() == fujimod_emulator_cpu::Model::CortexM4
-                && !self.m4_engine_reads.is_empty()
-            {
+            if !ready && cpu.model() == Model::CortexM4 && !self.m4_engine_reads.is_empty() {
                 let s = self.state.borrow();
                 let enable =
                     s.execution_policy == ExecutionPolicy::Interactive && board_loop_window(&s);
@@ -2744,7 +2978,12 @@ impl Board {
             }
             // The start address carries the Thumb bit on cores with both
             // instruction sets: read the PC and the status in one call.
-            let (pc, thumb) = match cpu.model() {
+            let model = if EXACT_A7 {
+                Model::CortexA7
+            } else {
+                cpu.model()
+            };
+            let (pc, thumb) = match model {
                 fujimod_emulator_cpu::Model::CortexM4 => (scalar(&**cpu, Register::Pc)?, true),
                 fujimod_emulator_cpu::Model::CortexR5F | fujimod_emulator_cpu::Model::CortexA7 => {
                     let mut values = [0; 2];
@@ -2764,7 +3003,7 @@ impl Board {
                 watchdog_us: 0,
                 instructions: (!blocks).then_some(limit),
             };
-            let threaded_mprofile = self.state.borrow().domain_thread(core);
+            let threaded_mprofile = !ready && self.state.borrow().domain_thread(core);
             if threaded_mprofile {
                 let s = self.state.borrow();
                 cpu.set_domain_anchor(Some(fujimod_emulator_cpu::domain::DomainAnchor {
@@ -2775,7 +3014,7 @@ impl Board {
                     wait: fujimod_emulator_cpu::domain::DomainWait::Yield,
                 }));
             }
-            let native_mprofile = mprofile_batches(&**cpu) && !threaded_mprofile;
+            let native_mprofile = !ready && mprofile_batches(&**cpu) && !threaded_mprofile;
             {
                 let s = self.state.borrow();
                 if let Some(events) = &s.send_events[core] {
@@ -2792,7 +3031,7 @@ impl Board {
             // PC. Resume the same slice at once: the stop is not a scheduling
             // boundary, so nothing else may run in between.
             loop {
-                while result.is_ok() {
+                while tracks_code && result.is_ok() {
                     let resync = self.code_resync(core)?;
                     let mut s = self.state.borrow_mut();
                     let resume = s.blocks[core]
@@ -2870,7 +3109,8 @@ impl Board {
                 };
             }
             engine_guard.stop();
-            engine_guard.set_instructions(cpu.instruction_progress().unwrap_or(0));
+            let progress = cpu.instruction_progress();
+            engine_guard.set_instructions(progress.unwrap_or(0));
             let mut s = self.state.borrow_mut();
             // SEVs the engine completed latched every event register; no
             // processor waited for one, so none wakes.
@@ -2890,7 +3130,9 @@ impl Board {
                 s.events[core] = true;
             }
             s.active_slice = None;
-            s.mprofile_loops.end_run();
+            if !EXACT_A7 {
+                s.mprofile_loops.end_run();
+            }
             use fujimod_emulator_cpu::{ExecutionError, Fault};
             if blocks
                 && matches!(
@@ -2905,19 +3147,32 @@ impl Board {
                 )
             {
                 s.settle_interrupted_block(&**cpu, core, scalar(&**cpu, Register::Pc)? & !1, true)?;
-            } else {
+            } else if tracks_code {
                 s.settle_block(core, None)?;
             }
-            s.end_code_slice(&**cpu, core);
+            if tracks_code {
+                s.end_code_slice(&**cpu, core);
+            }
             if std::mem::take(&mut s.code_write_deferred) {
                 s.code_run = RunCode::Unknown;
             }
-            s.sync(&**cpu, core)?;
+            // Progress describes the last run and reading it has no
+            // effect. Latching events cannot run the processor. Keep a
+            // fresh read after block or shadow settlement, and always
+            // subtract the progress already charged by callbacks.
+            if tracks_code {
+                s.sync(&**cpu, core)?;
+            } else {
+                debug_assert_eq!(progress, cpu.instruction_progress());
+                s.sync_progress(&**cpu, core, progress)?;
+            }
             if s.polls.active[core] && s.execution_policy == ExecutionPolicy::Exact {
                 // Only after the last sync can saved progress include skipped poll rounds.
                 s.accounted[core] = s.instructions[core] - run_start;
             }
-            s.sync_threaded_domain(&self.cpus, core)?;
+            if s.domain.is_some() {
+                s.sync_threaded_domain(&self.cpus, core)?;
+            }
             if let Some(error) = s.error.take() {
                 return Err(error);
             }
@@ -2974,7 +3229,7 @@ impl Board {
                 entered,
                 budget as u64,
                 boundary,
-                continuation::lock(&s.continuation).fired || self.host_pause.get(),
+                continuation_fired(&s) || self.host_pause.get(),
                 false,
                 false,
             );
@@ -2996,9 +3251,13 @@ impl Board {
             } else if s.execution_policy == ExecutionPolicy::Interactive {
                 ended_turn = Some(core);
             }
-            drop(s);
-            self.spin_hold(core, entered >= budget as u64)?;
-            self.register_loop_hold(core, pc, entered >= budget as u64)?;
+            let ran_budget = entered >= budget as u64;
+            if a7_cluster || self.cpus[core].model() == Model::CortexA7 {
+                self.register_loop_hold(&mut s, core, pc, ran_budget, plain_a7)?;
+            } else if ran_budget && self.cpus[core].model() == Model::ArmV8A {
+                drop(s);
+                self.spin_hold(core, true)?;
+            }
         }
     }
     /// Install or remove a processor's on-demand board store hook before it
@@ -3013,8 +3272,21 @@ impl Board {
         let Some(installed) = self.store_hooks_on_demand[core] else {
             return Ok(());
         };
-        let wanted = {
+        let (wanted, gate, spin_input) = {
             let s = self.state.borrow();
+            // In exact execution a core reporting its own writes needs no
+            // reservation hook or gate. Write watches are fixed until the
+            // host regains the board, so only a change in held spins can
+            // change that decision. Check both dynamic inputs on every turn.
+            let reports = self.cpus[core].reports_exclusive_writes();
+            let spinning = s.spins.any_held();
+            let spin_input =
+                (s.execution_policy == ExecutionPolicy::Exact && reports).then_some(spinning);
+            let reuse = spin_input.is_some() && self.store_hook_spin[core] == spin_input;
+            #[cfg(not(debug_assertions))]
+            if reuse {
+                return Ok(());
+            }
             // Concurrent windows keep ARMv7-A exclusives in the engine; an
             // A7 core's stores need the hook there only for a framework
             // monitor (M-profile) that reserves while peers run. A board
@@ -3025,7 +3297,7 @@ impl Board {
                 != fujimod_emulator_cpu::Model::CortexA7
                 || s.mprofile.iter().any(Option::is_some);
             let watching = s.memory.watching_writes();
-            let reserved = !self.cpus[core].reports_exclusive_writes()
+            let reserved = !reports
                 && s.exclusive
                     .lock()
                     .map_err(|_| "exclusive monitors poisoned")?
@@ -3036,15 +3308,25 @@ impl Board {
                     && concurrent_monitor,
                 watching,
                 reserved,
-                spinning: s.spins.any_held(),
+                spinning,
             };
             let gated = need.clears_reservations_only();
+            #[cfg(debug_assertions)]
+            if reuse {
+                debug_assert_eq!(need.installed(), installed.is_some());
+                debug_assert!(!gated);
+                debug_assert!(!self.bindings[core].stores_clear_reservations_only.get());
+                return Ok(());
+            }
             self.bindings[core]
                 .stores_clear_reservations_only
                 .set(gated);
-            (need.installed(), gated.then(|| s.exclusive.clone()))
+            (
+                need.installed(),
+                gated.then(|| s.exclusive.clone()),
+                spin_input,
+            )
         };
-        let (wanted, gate) = wanted;
         // A backend that accepts the gate runs stores natively while no
         // reservation is live; the hook still serves its other stores.
         self.cpus[core].gate_store_hooks(gate)?;
@@ -3075,6 +3357,7 @@ impl Board {
             }
             _ => (),
         }
+        self.store_hook_spin[core] = spin_input;
         Ok(())
     }
     /// The hook wiring a snapshot or keyframe binds to: the execution core's
@@ -3128,10 +3411,9 @@ impl Board {
             self.cpus[core].model(),
             fujimod_emulator_cpu::Model::ArmV8A | fujimod_emulator_cpu::Model::CortexA7
         ) && self.may_skip_polls(core);
-        let mut s = self.state.borrow_mut();
-        s.polls.active[core] = active;
-        s.polls.last[core] = None;
-        s.polls.run_end[core] = entered.saturating_add(budget);
+        self.state
+            .borrow_mut()
+            .begin_polls(core, entered, budget, active);
     }
     /// Whether a run of this processor in an ordered slice may fast-forward
     /// poll loops (`sync_poll_loops`).
@@ -3778,6 +4060,16 @@ fn set(cpu: &dyn Cpu, r: Register, v: u64) -> Result<(), String> {
     cpu.write_register(r, &v.to_le_bytes()[..n])
 }
 impl State {
+    fn begin_polls(&mut self, core: usize, entered: u64, budget: u64, active: bool) {
+        self.polls.active[core] = active;
+        self.polls.last[core] = None;
+        self.polls.run_end[core] = entered.saturating_add(budget);
+    }
+
+    fn tracks_code(&self, core: usize) -> bool {
+        self.blocks[core].is_some() || self.code_shadow[core].is_some()
+    }
+
     fn observe_store_reason(&mut self, core: usize, reason: StoreObserverReason) {
         if let Some(counters) = self
             .store_observer
@@ -3809,6 +4101,7 @@ impl State {
         }
     }
 
+    #[inline]
     fn finish_exit(
         &mut self,
         cpu: &dyn Cpu,
@@ -3817,6 +4110,19 @@ impl State {
         exit: Exit,
     ) -> Result<(), String> {
         self.polls.last[core] = None;
+        if matches!(exit, Exit::Stopped) {
+            return Ok(());
+        }
+        self.finish_architectural_exit(cpu, core, pc, exit)
+    }
+
+    fn finish_architectural_exit(
+        &mut self,
+        cpu: &dyn Cpu,
+        core: usize,
+        pc: u64,
+        exit: Exit,
+    ) -> Result<(), String> {
         match exit {
             Exit::BeforeInstruction(word) => {
                 let pc = scalar(cpu, Register::Pc)?;
@@ -3832,7 +4138,10 @@ impl State {
                             .ok_or("ARMv7-A framework instruction without a profile")?;
                         match profile.before_counted(cpu, pc, now, word, &self.exclusive)? {
                             // A failed condition retires the instruction unexecuted.
-                            armv7a::Entry::Execute => set(cpu, Register::Pc, pc.wrapping_add(4))?,
+                            armv7a::Entry::Execute => {
+                                let cpsr = scalar(cpu, fujimod_emulator_cpu::arm::CPSR)?;
+                                armv7a::retire(cpu, pc, cpsr as u32)?
+                            }
                             armv7a::Entry::Completed => (),
                             armv7a::Entry::DataAbort => {
                                 self.armv7a_entries[core].data_abort += 1;
@@ -3847,7 +4156,6 @@ impl State {
                     .checked_add(1)
                     .ok_or("instruction counter overflow")?;
             }
-            Exit::Stopped => (),
             Exit::Hint(hint) => self.hint(core, hint),
             Exit::Trap(t) if t.syndrome >> 26 == 1 => {
                 set(
@@ -4302,7 +4610,17 @@ impl State {
         }
     }
     fn sync(&mut self, cpu: &dyn Cpu, core: usize) -> Result<(), String> {
-        if let Some(progress) = cpu.instruction_progress() {
+        self.sync_progress(cpu, core, cpu.instruction_progress())
+    }
+
+    #[inline]
+    fn sync_progress(
+        &mut self,
+        cpu: &dyn Cpu,
+        core: usize,
+        progress: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(progress) = progress {
             let delta = progress.checked_sub(self.accounted[core]).ok_or_else(|| {
                 format!("CPU{core} entry count moved backward: {progress} < {} (policy {}, parallel {})",
                     self.accounted[core], self.execution_policy.name(), self.parallel.is_some())
@@ -4527,6 +4845,9 @@ impl State {
         accessor: Option<(usize, u64)>,
         f: impl FnOnce(&mut Bus, &mut Services<'_>) -> Result<T, String>,
     ) -> Result<T, String> {
+        // Also covers services outside ordinary MMIO, e.g. filling an
+        // executable device page on a fetch retry.
+        self.settled.quiet_turn = false;
         let Self {
             execution_policy,
             device_workers,
@@ -4785,9 +5106,33 @@ impl State {
         self.refresh_deadlines()?;
         Ok(())
     }
+    // Check the inputs to apply_memory and push_wired_pins without
+    // delivering interrupts or waking a processor on the skipped path.
+    #[cfg(debug_assertions)]
+    fn assert_quiet_boundary(&self) {
+        assert!(!self.decoders.pending());
+        if let Some(g) = &self.interrupts {
+            assert!(!g.gic.tracks_processor_security());
+            for core in 0..g.cores {
+                let pins = g.gic.pins(core).expect("sample quiet pins");
+                assert_eq!(pins, self.pins[core], "core {core}");
+                assert!(!self.parked_until_sgi[core] || !g.gic.sgi_pending(core).unwrap());
+                if pins.0 || pins.1 {
+                    assert!(self.armv7a_exact_events(core));
+                    assert!(
+                        !self.waiting[core] && !self.waiting_event[core],
+                        "core {core}"
+                    );
+                }
+            }
+        }
+    }
+
     fn push_pins(&mut self, cpus: &[Rc<dyn Cpu>]) -> Result<bool, String> {
+        self.push_wired_pins(cpus, false)
+    }
+    fn push_wired_pins(&mut self, cpus: &[Rc<dyn Cpu>], gic_only: bool) -> Result<bool, String> {
         self.pins_dirty = false;
-        let mut changed = false;
         // Whether this push left every value it touches as it found it. A
         // concurrent window changes these values from other threads, so only
         // an ordered slice, under either execution policy, can be a fixed
@@ -4799,33 +5144,9 @@ impl State {
             .as_ref()
             .is_none_or(|epoch| epoch.inline.is_some());
         self.settled.pass = false;
-        for (core, controller) in self.core_interrupts.iter().enumerate() {
-            if let Some(controller) = controller {
-                // Device-owned controller inputs are not tracked here.
-                settled = false;
-                let high = self.interrupt_delivery[core] && controller.inputs.irq();
-                if self.pins[core] != (high, false) {
-                    if cpus[core].features().architectural_exits {
-                        cpus[core].set_interrupt(Interrupt::Irq, high)?;
-                    }
-                    self.pins[core] = (high, false);
-                    changed = true;
-                }
-                if high {
-                    self.waiting[core] = false;
-                }
-            }
-        }
-        for (core, p) in self.aprofile.iter().enumerate() {
-            if let Some(p) = p {
-                for (line, level) in p.outputs(self.timeline.now())? {
-                    self.interrupts
-                        .as_mut()
-                        .ok_or("architectural timer has no interrupt controller")?
-                        .gic
-                        .set_ppi(core, line as usize, level)?;
-                }
-            }
+        let mut changed = false;
+        if !gic_only {
+            changed = self.push_local_pins(cpus, &mut settled)?;
         }
         // The GIC CPU interface signals for each processor's current Security
         // state; batched processors stop when they enter or leave EL3.
@@ -4875,8 +5196,46 @@ impl State {
                 }
             }
         }
-        settled &= !self.wake_pending_mprofile();
+        if !gic_only {
+            settled &= !self.wake_pending_mprofile();
+        }
         self.settled.pass = settled && !changed;
+        Ok(changed)
+    }
+    fn push_local_pins(
+        &mut self,
+        cpus: &[Rc<dyn Cpu>],
+        settled: &mut bool,
+    ) -> Result<bool, String> {
+        let mut changed = false;
+        for (core, controller) in self.core_interrupts.iter().enumerate() {
+            if let Some(controller) = controller {
+                // Device-owned controller inputs are not tracked here.
+                *settled = false;
+                let high = self.interrupt_delivery[core] && controller.inputs.irq();
+                if self.pins[core] != (high, false) {
+                    if cpus[core].features().architectural_exits {
+                        cpus[core].set_interrupt(Interrupt::Irq, high)?;
+                    }
+                    self.pins[core] = (high, false);
+                    changed = true;
+                }
+                if high {
+                    self.waiting[core] = false;
+                }
+            }
+        }
+        for (core, p) in self.aprofile.iter().enumerate() {
+            if let Some(p) = p {
+                for (line, level) in p.outputs(self.timeline.now())? {
+                    self.interrupts
+                        .as_mut()
+                        .ok_or("architectural timer has no interrupt controller")?
+                        .gic
+                        .set_ppi(core, line as usize, level)?;
+                }
+            }
+        }
         Ok(changed)
     }
 

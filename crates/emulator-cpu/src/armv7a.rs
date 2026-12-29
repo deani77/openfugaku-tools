@@ -527,7 +527,11 @@ pub fn enter_irq(cpu: &dyn Cpu) -> Result<bool, String> {
     write(arm::CPSR, next)?;
     write(arm::SPSR, cpsr)?;
     write(arm::CORE[14], pc.wrapping_add(4))?;
-    write(Register::Pc, base.wrapping_add(0x18))?;
+    // A PC write selects the state from bit 0, so name the handler's state.
+    write(
+        Register::Pc,
+        base.wrapping_add(0x18) | handler_thumb(sctlr) >> 5,
+    )?;
     Ok(true)
 }
 

@@ -187,7 +187,7 @@ fn decode_transfer(c: &Cluster, core: usize, pc: u32, word: u32) -> Result<Trans
             user: unprivileged,
             alignment: bytes.min(4),
             exclusive: false,
-            writeback: unprivileged.then_some((
+            writeback: (unprivileged || bytes == 8 && (!pre || word & (1 << 21) != 0)).then_some((
                 rn,
                 if up {
                     base.wrapping_add(offset)
@@ -250,6 +250,121 @@ fn decode_transfer(c: &Cluster, core: usize, pc: u32, word: u32) -> Result<Trans
     ))
 }
 
+/// T32 LDRD/STRD, with the first halfword in the low bits. P and W
+/// cannot both be clear (that space includes the exclusive transfers).
+pub fn thumb_doubleword(cpu: &dyn Cpu, pc: u32, word: u32) -> Result<Option<Transfer>, String> {
+    if word & 0xfe40 != 0xe840 || word & 0x0120 == 0 {
+        return Ok(None);
+    }
+    let rn = (word & 15) as usize;
+    let base = if rn == 15 {
+        pc.wrapping_add(4) & !3
+    } else {
+        Cluster(cpu).reg(0, arm::CORE[rn])?
+    };
+    let offset = (word >> 16 & 255) * 4;
+    let indexed = if word & 0x80 != 0 {
+        base.wrapping_add(offset)
+    } else {
+        base.wrapping_sub(offset)
+    };
+    Ok(Some(Transfer {
+        address: if word & 0x100 == 0 { base } else { indexed },
+        bytes: 8,
+        access: if word & 16 != 0 {
+            Access::Read
+        } else {
+            Access::Write
+        },
+        user: false,
+        alignment: 4,
+        exclusive: false,
+        writeback: (word & 32 != 0).then_some((rn, indexed)),
+    }))
+}
+
+/// Status register, width and byte offset for a T32 store-exclusive.
+/// The word form places Rd above the scaled offset. Other widths put
+/// Rd in the low nibble of the second halfword and have no offset.
+pub fn thumb_store_exclusive(word: u32) -> Option<(u32, u32, u32)> {
+    let second = word >> 16;
+    match word & 0xfff0 {
+        0xe840 => Some((second >> 8 & 15, 4, (second & 255) * 4)),
+        0xe8c0 => {
+            let bytes = match second & 0xff0 {
+                0xf40 => 1,
+                0xf50 => 2,
+                _ if second & 0xf0 == 0x70 => 8,
+                _ => return None,
+            };
+            Some((second & 15, bytes, 0))
+        }
+        _ => None,
+    }
+}
+
+fn fault_transfer(c: &Cluster, pc: u32) -> Result<Transfer, String> {
+    let word = c.word(0, u64::from(pc))?;
+    if c.reg(0, arm::CPSR)? & 0x20 != 0 {
+        if let Some(pair) = thumb_doubleword(c.0, pc, word)? {
+            return Ok(pair);
+        }
+        if let Some((_, bytes, offset)) = thumb_store_exclusive(word) {
+            let base = c.reg(0, arm::CORE[(word & 15) as usize])?;
+            return Ok(Transfer {
+                address: base.wrapping_add(offset),
+                bytes,
+                access: Access::Write,
+                alignment: bytes,
+                exclusive: true,
+                user: false,
+                writeback: None,
+            });
+        }
+        // T32 LDM/STM and VFP transfers have the same address fields
+        // as A32 once the two halfwords are in instruction order.
+        let first = word as u16;
+        if matches!(first & 0xffc0, 0xe880 | 0xe900)
+            || (first & 0xfe00 == 0xec00 && matches!(word >> 24 & 15, 10 | 11))
+        {
+            return decode_transfer(c, 0, pc, word.rotate_left(16));
+        }
+        // Indexed byte, halfword and word transfers with imm8 and W set.
+        // The register still holds the base from before the instruction.
+        if matches!(
+            first & 0xfff0,
+            0xf800 | 0xf810 | 0xf820 | 0xf830 | 0xf840 | 0xf850 | 0xf910 | 0xf930
+        ) && word & 0x0900_0000 == 0x0900_0000
+            && first & 15 != 15
+        {
+            let base = c.reg(0, arm::CORE[(first & 15) as usize])?;
+            let offset = word >> 16 & 255;
+            let bytes = 1 << ((first >> 5) & 3);
+            let address = if word & (1 << 26) == 0 {
+                base
+            } else if word & (1 << 25) != 0 {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            };
+            return Ok(Transfer {
+                address,
+                bytes,
+                access: if first & 16 != 0 {
+                    Access::Read
+                } else {
+                    Access::Write
+                },
+                alignment: bytes,
+                exclusive: false,
+                user: false,
+                writeback: None,
+            });
+        }
+    }
+    decode_transfer(c, 0, pc, word)
+}
+
 /// Enter the prefetch (`fetch`) or data abort for the instruction at PC that
 /// the engine reported: latch IFSR/IFAR or DFSR/DFAR, then take the
 /// exception to abort mode with IRQ and asynchronous aborts masked.
@@ -266,7 +381,7 @@ pub fn enter(cpu: &dyn Cpu, fetch: bool) -> Result<(), String> {
         if fetch {
             return Err("Prefetch abort with the MMU off is unmodeled".into());
         }
-        let transfer = decode_transfer(&c, core, pc, c.word(core, u64::from(pc))?)?;
+        let transfer = fault_transfer(&c, pc)?;
         if transfer.address & (transfer.alignment - 1) == 0 {
             return Err("Data abort with the MMU off is not an alignment fault".into());
         }
@@ -276,18 +391,30 @@ pub fn enter(cpu: &dyn Cpu, fetch: bool) -> Result<(), String> {
             |crn, crm, opc2| c.cp(core, crn, crm, 0, opc2).map(|v| v as u32),
             c.reg(core, arm::CPSR)?,
         )?;
-        let status = mmu
-            .translate(pc, Access::Fetch, mmu.user, |a| c.table_word(a))?
+        let fetch = |address| mmu.translate(address, Access::Fetch, mmu.user, |a| c.table_word(a));
+        let mut address = pc;
+        let mut result = fetch(pc)?;
+        // A wide Thumb instruction can start on an executable page
+        // and fault on its second half. IFAR identifies that half, but
+        // the return address still derives from the instruction PC.
+        if result.is_ok() && pc & 4095 == 4094 && c.reg(core, arm::CPSR)? & 32 != 0 {
+            let mut first = [0; 2];
+            cpu.read_virtual(pc.into(), Access::Fetch, &mut first)?;
+            if u16::from_le_bytes(first) >= 0xe800 {
+                address = pc.wrapping_add(2);
+                result = fetch(address)?;
+            }
+        }
+        let status = result
             .err()
             .ok_or("Prefetch abort is not explained by the architectural page tables")?;
-        (pc, status, Access::Fetch)
+        (address, status, Access::Fetch)
     } else {
         let mmu = Mmu::read(
             |crn, crm, opc2| c.cp(core, crn, crm, 0, opc2).map(|v| v as u32),
             c.reg(core, arm::CPSR)?,
         )?;
-        let word = c.word(core, u64::from(pc))?;
-        let transfer = decode_transfer(&c, core, pc, word)?;
+        let transfer = fault_transfer(&c, pc)?;
         if transfer.address & (transfer.alignment - 1) != 0 {
             if mmu.sctlr & 2 == 0 && !transfer.exclusive {
                 return Err("Unaligned ARM data-abort diagnosis is unsupported".into());
@@ -352,5 +479,9 @@ pub fn enter_reported(
     write(arm::CPSR, new)?;
     write(arm::SPSR, old)?;
     write(arm::CORE[14], pc.wrapping_add(return_offset))?;
-    write(Register::Pc, base + offset)
+    // A PC write selects the state from bit 0, so name the handler's state.
+    write(
+        Register::Pc,
+        (base + offset) | (super::handler_thumb(sctlr) >> 5),
+    )
 }

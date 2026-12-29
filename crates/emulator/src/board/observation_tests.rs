@@ -5,7 +5,7 @@ use super::bus::{Bus, Mode};
 use super::factory::{Graph, MemoryMap, Options, Processor, Ram};
 use super::memory::BusMapping;
 use super::*;
-use fujimod_catalog_configuration::RunEngine;
+use fujimod_catalog_configuration::{RunCpuBackend, RunEngine};
 use fujimod_emulator_cpu::{Model, Register, arm, timeline::Ratio};
 
 const CODE: u64 = 0x1000;
@@ -43,7 +43,13 @@ fn a7_graph() -> Graph {
 }
 
 fn a7_board() -> Board {
-    let mut board = a7_graph()
+    a7_board_on(RunCpuBackend::Unicorn)
+}
+
+fn a7_board_on(backend: RunCpuBackend) -> Board {
+    let mut graph = a7_graph();
+    graph.processors[0].cpu_backend = backend;
+    let mut board = graph
         .build(
             Options::new(RunEngine::Unicorn).with_translation_cache_size_bytes(1 << 20),
             Bus::new(Mode::Strict),
@@ -237,6 +243,133 @@ fn instruction_points_take_thumb_entries_in_interworking_form() {
     // A point requested without bit 0 reports its even address.
     assert_eq!(points.event(), Some(CODE + 2));
     board.instruction_points_end(0, &mut points).unwrap();
+}
+
+/// A host PC write is an interworking branch on both engines: bit 0 selects
+/// the state and is not part of the address. An observer that sends a core
+/// from ARM code into a Thumb function and back relies on it.
+#[test]
+fn host_pc_write_selects_the_state_from_bit_0_on_both_engines() {
+    const ARM: u64 = CODE + 0x100;
+    let cpsr = Register::Arm32(arm::Register::Cpsr);
+    let mut seen = vec![];
+    for backend in [RunCpuBackend::Unicorn, RunCpuBackend::Dynarmic] {
+        if backend == RunCpuBackend::Dynarmic && !super::factory::dynarmic_available() {
+            continue;
+        }
+        let mut board = a7_board_on(backend);
+        // Thumb at CODE: adds r0, #1; adds r0, #1; bx lr; nop.
+        words(&board, CODE, &[0x3001_3001, 0xbf00_4770]);
+        // ARM at ARM: add r1, r1, #1; add r1, r1, #1; b .
+        words(&board, ARM, &[0xe281_1001, 0xe281_1001, 0xeaff_fffe]);
+        let mut points = board
+            .instruction_points_begin(0, vec![ARM + 4, CODE + 2])
+            .unwrap();
+        let mut state = vec![];
+        let mut note = |board: &Board| {
+            state.push((
+                board.read_register(0, Register::Pc).unwrap(),
+                board.read_register(0, cpsr).unwrap(),
+                board.read_register(0, arm::CORE[0]).unwrap(),
+                board.read_register(0, arm::CORE[1]).unwrap(),
+                board.instruction_counts(),
+            ));
+        };
+        board.write_register(0, Register::Pc, ARM).unwrap();
+        board.run_for_instructions(8, 1).unwrap();
+        assert_eq!(points.event(), Some(ARM + 4), "{backend:?}");
+        note(&board);
+        // The observer calls the Thumb function, to return to the stopped
+        // ARM instruction.
+        board.write_register(0, arm::CORE[14], ARM + 4).unwrap();
+        board.write_register(0, Register::Pc, CODE + 1).unwrap();
+        note(&board);
+        assert_eq!(
+            board.read_register(0, Register::Pc).unwrap(),
+            CODE,
+            "{backend:?}"
+        );
+        assert_ne!(
+            board.read_register(0, cpsr).unwrap() & 0x20,
+            0,
+            "{backend:?}: Thumb state after an odd PC write"
+        );
+        points.resume(board.read_register(0, Register::Pc).unwrap(), ARM + 4);
+        board.run_for_instructions(8, 1).unwrap();
+        assert_eq!(points.event(), Some(CODE + 2), "{backend:?}");
+        note(&board);
+        points.resume(CODE + 2, CODE + 2);
+        board.run_for_instructions(8, 1).unwrap();
+        // Back at the ARM instruction, in ARM state, through the guest's bx.
+        assert_eq!(points.event(), Some(ARM + 4), "{backend:?}");
+        note(&board);
+        assert_eq!(board.read_register(0, arm::CORE[0]).unwrap(), 2);
+        // An even PC write leaves Thumb state.
+        board.write_register(0, Register::Pc, CODE + 1).unwrap();
+        board.write_register(0, Register::Pc, ARM + 8).unwrap();
+        note(&board);
+        assert_eq!(
+            board.read_register(0, cpsr).unwrap() & 0x20,
+            0,
+            "{backend:?}: ARM state after an even PC write"
+        );
+        // The same through the ARM name of the register.
+        board.write_register(0, arm::PC, CODE + 1).unwrap();
+        note(&board);
+        assert_ne!(board.read_register(0, cpsr).unwrap() & 0x20, 0);
+        board.write_register(0, arm::PC, ARM + 8).unwrap();
+        points.resume(ARM + 8, ARM + 4);
+        board.run_for_instructions(3, 1).unwrap();
+        note(&board);
+        board.instruction_points_end(0, &mut points).unwrap();
+        seen.push(state);
+    }
+    assert_eq!(
+        seen.len(),
+        1 + usize::from(super::factory::dynarmic_available())
+    );
+    if let [unicorn, dynarmic] = &seen[..] {
+        assert_eq!(unicorn, dynarmic);
+    }
+}
+
+#[test]
+fn r5f_host_pc_writes_select_the_instruction_set_from_bit_0_on_both_engines() {
+    const THUMB: u64 = 0x10000;
+    const ARM: u64 = 0x10100;
+    let exercise = |backend| {
+        let mut board = r5f_board_on(backend);
+        board.write_register(0, arm::CPSR, 0xd3).unwrap();
+        words(&board, THUMB, &[0xe7fe_3001]); // Thumb: adds r0, #1; b .
+        words(&board, ARM, &[0xe281_1001, 0xeaff_fffe]); // ARM: add r1, r1, #1; b .
+        let state = |board: &Board| {
+            let regs = arm::CORE.map(|r| board.read_register(0, r).unwrap());
+            (regs, board.read_register(0, arm::CPSR).unwrap())
+        };
+        let mut seen = vec![];
+        for (pc, count) in [(Register::Pc, 1), (arm::PC, 2)] {
+            board.write_register(0, pc, THUMB | 1).unwrap();
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[15], cpsr), (THUMB, 0xf3), "{backend:?} {pc:?}");
+            run(&mut board, 1);
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[0], regs[15], cpsr), (count, THUMB + 2, 0xf3));
+            seen.push((regs, cpsr));
+
+            board.write_register(0, pc, ARM).unwrap();
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[15], cpsr), (ARM, 0xd3), "{backend:?} {pc:?}");
+            run(&mut board, 1);
+            let (regs, cpsr) = state(&board);
+            assert_eq!((regs[1], regs[15], cpsr), (count, ARM + 4, 0xd3));
+            seen.push((regs, cpsr));
+        }
+        seen
+    };
+    let reference = exercise(RunCpuBackend::Unicorn);
+    if super::factory::dynarmic_available() {
+        assert_eq!(exercise(RunCpuBackend::Dynarmic), reference);
+    }
 }
 
 #[test]
@@ -540,9 +673,13 @@ fn a7_watch_is_observation_only() {
 // The R-profile path is unchanged: an identity-mapped store is recorded with
 // the same fields as before.
 fn r5f_board() -> Board {
+    r5f_board_on(Default::default())
+}
+
+fn r5f_board_on(cpu_backend: RunCpuBackend) -> Board {
     Graph {
         processors: vec![Processor {
-            cpu_backend: Default::default(),
+            cpu_backend,
             model: Model::CortexR5F,
             registers: vec![(Register::Pc, 0x10000)],
             released: true,

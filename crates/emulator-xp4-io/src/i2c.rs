@@ -1243,6 +1243,13 @@ impl Device for ByteI2c {
         }
         self.advance_touch(cx);
     }
+    fn future_deadline_is_stable(&self) -> bool {
+        // A future deadline is a stored tick: the pending phase's
+        // completion, or the touch chip's next queued input, sample,
+        // long-press or ready tick. Whatever is due at once is answered
+        // with the asking tick and is not in the future.
+        true
+    }
     fn next_deadline(&self, now: u64) -> Option<u64> {
         if self.irq_dirty {
             return Some(now);

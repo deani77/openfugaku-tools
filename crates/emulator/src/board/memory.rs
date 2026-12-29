@@ -316,7 +316,7 @@ impl Memory {
                 .regions
                 .iter()
                 .zip(&self.trackers)
-                .map(|((base, b), t)| (*base, unsafe { t.capture_backing(b, true) }))
+                .map(|((base, b), t)| (*base, unsafe { t.inspect_backing(b) }))
                 .collect(),
             mappings: self.mappings.borrow().clone(),
         }

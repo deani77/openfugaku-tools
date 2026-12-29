@@ -43,6 +43,7 @@
 //! raises the line until +0x734 bit 0 is cleared. The image is not read and no face is
 //! detected: the result words read zero. The run time and the arming
 //! latency are not measured. Runs in modes 1 to 3 are refused.
+use fujimod_emulator_devices::bus::ReadValidity;
 use fujimod_emulator_devices::{Cx, Device};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -138,21 +139,15 @@ impl FaceDetector {
     }
 }
 
-impl Device for FaceDetector {
-    fn future_deadline_is_stable(&self) -> bool {
-        true
-    }
-    fn name(&self) -> &'static str {
-        "xp4-face-detector"
-    }
-    fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
-        self.advance(cx);
+impl FaceDetector {
+    /// The word a read returns from the state as it stands, or None for an
+    /// access that is not modeled.
+    fn word(&self, address: u64, size: u8) -> Option<u32> {
         let offset = address.wrapping_sub(self.base);
         if size != 4 || offset & 3 != 0 || offset >= WINDOW {
-            cx.unmodeled();
-            return 0;
+            return None;
         }
-        u64::from(match offset {
+        Some(match offset {
             CONTROL => u32::from(self.state.due.is_none()),
             START => u32::from(self.state.start),
             MODE => self.state.mode,
@@ -162,11 +157,42 @@ impl Device for FaceDetector {
             ARM => u32::from(self.state.armed),
             o if RESULTS.contains(&o) || (FACES.0..FACES.1).contains(&o) => 0,
             o if configuration(o) => self.state.words.get(&o).copied().unwrap_or(0),
-            _ => {
-                cx.unmodeled();
-                return 0;
-            }
+            _ => return None,
         })
+    }
+}
+
+impl Device for FaceDetector {
+    fn future_deadline_is_stable(&self) -> bool {
+        true
+    }
+    fn name(&self) -> &'static str {
+        "xp4-face-detector"
+    }
+    fn read(&mut self, cx: &mut Cx<'_>, address: u64, size: u8) -> u64 {
+        self.advance(cx);
+        match self.word(address, size) {
+            Some(word) => u64::from(word),
+            None => {
+                cx.unmodeled();
+                0
+            }
+        }
+    }
+    fn projected_value_until(&self, address: u64, size: u8) -> Option<ReadValidity> {
+        // Every word is a function of the stored state, which only a write
+        // or the end of the run in progress changes. A read never does.
+        self.word(address, size).map(|_| ReadValidity {
+            before: self.state.due.unwrap_or(u64::MAX),
+            countdown_expiry: None,
+        })
+    }
+    fn read_without_advance(&self, address: u64, size: u8, now: u64) -> Option<u64> {
+        // At or after the end of the run a read finishes it first.
+        if self.state.due.is_some_and(|at| at <= now) {
+            return None;
+        }
+        self.word(address, size).map(u64::from)
     }
     fn write(&mut self, cx: &mut Cx<'_>, address: u64, size: u8, value: u64) {
         self.advance(cx);
@@ -272,6 +298,88 @@ mod tests {
         cx.refusal().is_some()
     }
 
+    /// At every tick around two runs, in both modes, and for every word of
+    /// the window: a read without advancing either declines or returns what
+    /// the advancing read returns, and that read then changes nothing; the
+    /// validity ends where the value can first differ.
+    #[test]
+    fn a_read_without_advancing_is_the_advancing_read() {
+        for mode in [0, 4] {
+            let mut d = FaceDetector::new(BASE, 123, 10).unwrap();
+            let mut h = TestHost::new();
+            write(&mut d, &mut h, BASE + MODE, mode);
+            write(&mut d, &mut h, BASE + 0x330, 0x1234);
+            let mut accepted = 0;
+            let mut declined = 0;
+            for now in 0..60u64 {
+                advance(&mut d, &mut h, now);
+                match now {
+                    3 | 30 => {
+                        write(&mut d, &mut h, BASE + ARM, 1);
+                        write(&mut d, &mut h, BASE + CHANNEL_CLEAR, 0x0000_0111);
+                        write(&mut d, &mut h, BASE + START, 1);
+                    }
+                    20 | 47 => write(&mut d, &mut h, BASE + FINISHED_CLEAR, 1),
+                    _ => (),
+                }
+                let saved = d.save();
+                let due = d.state.due;
+                // Ask from this tick and from each later one up to past the run's end.
+                for at in now..now + 14 {
+                    for offset in (0..WINDOW + 8).step_by(4).chain([1, 0x702]) {
+                        for size in [4u8, 2] {
+                            let address = BASE + offset;
+                            let quiet = d.read_without_advance(address, size, at);
+                            let validity = d.projected_value_until(address, size);
+                            let mut probe = FaceDetector::new(BASE, 123, 10).unwrap();
+                            probe.restore(&saved).unwrap();
+                            let mut ph = TestHost::new();
+                            ph.now = at;
+                            let (value, refused) = {
+                                let mut cx = ph.cx();
+                                let value = probe.read(&mut cx, address, size);
+                                (value, cx.refusal().is_some())
+                            };
+                            if due.is_some_and(|tick| at >= tick) {
+                                assert_eq!(quiet, None, "pending at {due:?}, probe at {at}");
+                            }
+                            match quiet {
+                                Some(quiet) => {
+                                    accepted += 1;
+                                    assert!(!refused, "{mode} {now} {at} {offset:#x}");
+                                    assert_eq!(quiet, value, "{mode} {now} {at} {offset:#x}");
+                                    assert_eq!(
+                                        probe.save(),
+                                        saved,
+                                        "{mode} {now} {at} {offset:#x}"
+                                    );
+                                    assert!(
+                                        ph.irqs.is_empty()
+                                            && ph.levels.is_empty()
+                                            && ph.effects.is_empty()
+                                    );
+                                    let validity = validity.unwrap();
+                                    assert_eq!(validity.before, due.unwrap_or(u64::MAX));
+                                    assert_eq!(validity.countdown_expiry, None);
+                                }
+                                None => {
+                                    declined += 1;
+                                    // Declined only for an access that is not
+                                    // modeled or once the run's end is reached.
+                                    assert!(refused || due.is_some_and(|tick| at >= tick));
+                                }
+                            }
+                        }
+                    }
+                }
+                assert_eq!(d.save(), saved);
+            }
+            assert!(
+                accepted > 100_000 && declined > 10_000,
+                "{accepted} {declined}"
+            );
+        }
+    }
     #[test]
     fn a_run_arms_the_channels_and_finishes_without_faces() {
         let mut d = FaceDetector::new(BASE, 123, 10).unwrap();

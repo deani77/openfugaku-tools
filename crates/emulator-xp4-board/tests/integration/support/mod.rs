@@ -63,6 +63,73 @@ fn strict_definitions_choose_the_native_backend_and_allow_an_override() {
     }
 }
 
+#[test]
+fn translated_code_megabytes_requires_an_integer_in_range_on_either_backend() {
+    use serde_json::json;
+    for backend in ["unicorn", "dynarmic"] {
+        let mut options = json!({
+            "ram_size": 65536, "cores": 1, "discovery": false, "cbar": 131072,
+            "cpu_backend": backend
+        });
+        for bad in [
+            json!(0),
+            json!(7),
+            json!(129),
+            json!(-1),
+            json!(8.5),
+            json!("32"),
+            json!(true),
+            Value::Null,
+        ] {
+            options["translated_code_megabytes"] = bad.clone();
+            let error = serde_json::from_str::<Definition>(&options.to_string())
+                .err()
+                .unwrap();
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("translated_code_megabytes = {bad}"))
+                    && message.contains("integer in 8..=128"),
+                "{message}"
+            );
+        }
+        for size in [8, 128] {
+            options["translated_code_megabytes"] = size.into();
+            serde_json::from_value::<Definition>(options.clone()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn translated_code_capacity_reaches_each_a7_including_window_workers() {
+    let mut options = serde_json::json!({
+        "ram_size": 65536, "cores": 4, "discovery": false, "cbar": 131072,
+        "cpu_backend": "unicorn", "translated_code_megabytes": 32
+    });
+    let capacities = |options| {
+        let machine = board(options).unwrap();
+        machine
+            .0
+            .borrow()
+            .board
+            .exit_counters()
+            .into_iter()
+            .map(|c| c.unwrap().get("translated_code_bytes").copied())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(capacities(options.clone()), [None; 4]);
+    if fujimod_emulator::board::factory::dynarmic_available() {
+        options["cpu_backend"] = "dynarmic".into();
+        assert_eq!(capacities(options.clone()), [Some(32 << 20); 4]);
+        options["parallel_windows"] = 100.into();
+        assert_eq!(capacities(options.clone()), [Some(32 << 20); 4]);
+        options
+            .as_object_mut()
+            .unwrap()
+            .remove("translated_code_megabytes");
+        assert_eq!(capacities(options), [Some(128 << 20); 4]);
+    }
+}
+
 /// GIC distributor pending words, one per 32 lines.
 pub struct Interrupts {
     pub pending: Vec<u32>,

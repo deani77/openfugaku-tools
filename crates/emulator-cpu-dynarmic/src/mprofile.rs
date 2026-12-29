@@ -380,6 +380,10 @@ impl Core {
                 && (!write || !shared.code_tracker.overlaps(pointer, len as usize))
             {
                 if cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+                    // The whole transfer can run without a store callback.
+                    if write {
+                        shared.mark_backing_write(pointer, len as usize);
+                    }
                     shared.install_inline_page(start, pointer, access);
                 }
                 return;
@@ -391,7 +395,7 @@ impl Core {
         shared.thumb_transfer_rejected.set(true);
     }
 
-    fn thumb_halfword(&self, pc: u32) -> Result<u16, ExecutionError> {
+    pub(super) fn thumb_halfword(&self, pc: u32) -> Result<u16, ExecutionError> {
         let address = pc & !3;
         let word = self
             .shared
@@ -634,7 +638,7 @@ impl Core {
                         ffi::DynarmicExitReason::Timeout | ffi::DynarmicExitReason::Replay
                     )
                 {
-                    return Self::finish_run(status);
+                    return self.finish_run(status);
                 }
                 if remaining() == 0 {
                     break;
@@ -716,7 +720,7 @@ impl Core {
                 continue;
             }
             if status != ffi::DynarmicExitReason::Timeout {
-                return Self::finish_run(status);
+                return self.finish_run(status);
             }
             if executed == 0 {
                 return Err(format!("Dynarmic did not advance at {pc:#010x}").into());

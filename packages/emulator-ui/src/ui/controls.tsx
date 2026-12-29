@@ -216,6 +216,13 @@ export class ControlSession {
     });
     return task;
   }
+  /** Whether a relative dial also has a press, under its own id or as `<id>.press`. */
+  pressable(id: string) {
+    const input = this.inputs.get(id);
+    return (
+      !!input?.relative && (input.kind === 'button' || !!this.inputs.get(`${id}.press`)?.supported)
+    );
+  }
   press(id: string, pointer: number | string, stage?: string) {
     if (
       !this.ready ||
@@ -260,7 +267,7 @@ export class ControlSession {
     event.preventDefault();
     dial.setPointerCapture(event.pointerId);
     const values = dial.querySelector<HTMLElement>('.vals')!;
-    const ticks = dial.classList.contains('ticks');
+    const relative = !!this.inputs.get(id)!.relative;
     const initialTicks = parseFloat(values.style.backgroundPositionX) || 0;
     const centers = Array.from(values.children, (value) => {
       const label = value as HTMLElement;
@@ -307,7 +314,7 @@ export class ControlSession {
             ? 0
             : distance / Math.abs(neighbor - centers[index]);
       } else {
-        remainder += delta * (ticks ? 1 : -1);
+        remainder += delta * (relative ? 1 : -1);
         const steps = Math.trunc(remainder / 16);
         remainder -= steps * 16;
         for (let n = 0; n < Math.abs(steps); n++) {
@@ -319,7 +326,7 @@ export class ControlSession {
         rotation.fraction = this.clampFraction(id, remainder / 16);
       }
       this.changed();
-      if (ticks) values.style.backgroundPositionX = `${tickPosition + remainder}px`;
+      if (relative) values.style.backgroundPositionX = `${tickPosition + remainder}px`;
       else this.renders.get(id)?.();
     };
     const end = (up: PointerEvent) => {
@@ -331,15 +338,19 @@ export class ControlSession {
       window.removeEventListener('pointercancel', end);
       dial.removeEventListener('lostpointercapture', end);
       this.rotation = undefined;
-      // A click without travel turns a positional dial one step, so a tap
-      // moves it the way one detent would; dragging still sets any position.
-      if (tap && travelled < 4 && !ticks && this.step(id, 1))
-        this.detent.step(this.detentSounds[id]);
+      // A click without travel presses a dial that has a press. It turns a
+      // positional dial one step, so a tap moves it the way one detent would;
+      // dragging still sets any position.
+      if (tap && travelled < 4) {
+        if (this.pressable(id)) {
+          if (!this.disabled(id)) void this.pulse(id);
+        } else if (!relative && this.step(id, 1)) this.detent.step(this.detentSounds[id]);
+      }
       this.changed();
-      values.style.transition = ticks
+      values.style.transition = relative
         ? 'background-position-x 140ms ease-out'
         : 'transform 140ms ease-out';
-      if (ticks) values.style.backgroundPositionX = `${tickPosition}px`;
+      if (relative) values.style.backgroundPositionX = `${tickPosition}px`;
       else this.renders.get(id)?.();
       if (dial.hasPointerCapture(event.pointerId)) dial.releasePointerCapture(event.pointerId);
       this.stopRotation = undefined;
@@ -631,6 +642,12 @@ function Dial(props: { session: ControlSession; id: string; node: ControlNode })
       aria-valuemax={Math.max(0, positions.length - 1)}
       aria-valuetext={selected() ?? ''}
       onKeyDown={(event) => {
+        if ([' ', 'Enter'].includes(event.key) && props.session.pressable(props.id)) {
+          event.preventDefault();
+          if (!event.repeat && !props.session.disabled(props.id))
+            void props.session.pulse(props.id);
+          return;
+        }
         if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(event.key)) return;
         event.preventDefault();
         props.session.detent.beginGesture(event);

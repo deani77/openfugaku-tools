@@ -445,6 +445,9 @@ impl Gic {
 }
 
 impl fujimod_emulator_devices::gic::InterruptController for Gic {
+    fn outputs_change_only_through_calls(&self) -> bool {
+        true
+    }
     fn pins(&self, core: usize) -> Result<(bool, bool), String> {
         if core >= self.cores {
             return Err("GICv2 output targets absent processor".into());

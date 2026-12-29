@@ -119,6 +119,27 @@ impl KnownDeadlines {
         }
         true
     }
+    /// Whether every steady node's answer holds at `now`, without ending the
+    /// steadiness of a node the clock has reached (`steady_holds` does that,
+    /// and counts it): then this is false and callers ask each node.
+    #[inline]
+    fn steady_at(&self, now: u64) -> bool {
+        self.owner_keeps && self.steady_since <= now && now < self.steady_until
+    }
+    /// What `next` returns for `id` at a tick `steady_at` accepted, when the
+    /// node is steady: `Some` of its last answer, which `next` would return
+    /// without asking the model or changing anything. A steady node was
+    /// asked at or before `steady_since`, its answer is absent or at or
+    /// after `steady_until`, and none of its inputs changed since (`changed`
+    /// ends the steadiness of every observer).
+    #[inline]
+    fn steady_answer(&self, steady: bool, id: usize) -> Option<Option<u64>> {
+        if steady && self.steady[id] {
+            Some(self.asked[id].and_then(|asked| asked.deadline))
+        } else {
+            None
+        }
+    }
     /// The owner now has `deadline` for `id`, which the refresh asked or
     /// reused at `now`: the node is steady if that is its current answer.
     fn keep(&mut self, id: usize, now: u64, deadline: Option<u64>) {
@@ -152,6 +173,11 @@ impl KnownDeadlines {
                 .iter()
                 .all(|&input| self.changes[input] <= asked.stamp)
         {
+            debug_assert_eq!(
+                asked.deadline,
+                device.next_deadline(now),
+                "stale deadline for node {id} at {now}"
+            );
             return asked.deadline;
         }
         let deadline = device.next_deadline(now);
@@ -1493,13 +1519,33 @@ impl Bus {
                 .before
                 .min(validity.countdown_expiry.unwrap_or(u64::MAX))
         });
+        // Host-only: a steady dependent would answer with the deadline it
+        // was last asked for (`KnownDeadlines::steady_answer`), so the many
+        // dependents of an XP4 model are not each asked again on every read.
+        let steady = self.known.steady_at(at);
         for index in 0..self.dependents[device].len() {
             let dependent = self.dependents[device][index];
-            let deadline = self.deadline(dependent, at);
+            let (deadline, kept) = match self.known.steady_answer(steady, dependent) {
+                Some(kept) => {
+                    debug_assert_eq!(kept, self.deadline(dependent, at));
+                    (kept, true)
+                }
+                None => (self.deadline(dependent, at), false),
+            };
             if deadline != deadlines[dependent] || deadline.is_some_and(|due| due <= at) {
                 return None;
             }
-            if !self.windows[dependent].device.future_deadline_is_stable() {
+            // Every deadline that reaches here is after `at`, so a validity
+            // that ends at `at` stays there whatever the dependent answers:
+            // an unstable one sets it to `at`, a stable one keeps the smaller.
+            if valid_before == at {
+                continue;
+            }
+            // A steady dependent's deadline is stable by its declaration
+            // (`deadline_inputs`): until one of its inputs changes, a read
+            // at any later tick before that deadline is given the same
+            // kept answer. Only the others are asked.
+            if !kept && !self.windows[dependent].device.future_deadline_is_stable() {
                 valid_before = at;
             } else if let Some(deadline) = deadline {
                 valid_before = valid_before.min(deadline);
@@ -2083,6 +2129,11 @@ impl Bus {
                 if !deferred {
                     self.mark_local(id);
                 } else if self.known.steady[id] {
+                    debug_assert_eq!(
+                        self.known.asked[id].unwrap().deadline,
+                        self.windows[id].device.next_deadline(now),
+                        "stale steady deadline for node {id} at {now}"
+                    );
                     continue;
                 } else {
                     self.deferred_asked.push(id);
@@ -2507,11 +2558,18 @@ mod tests {
         assert!(bus.deadline_inputs(ids[1], vec![ids[1]]).is_err());
         assert!(bus.deadline_inputs(ids[1], vec![9]).is_err());
         let _ = bus.changed_deadlines(7).count();
-        // How often the declared models 0 and 1 were asked. Undeclared
-        // models are asked on every pass (and by debug checks).
-        let counts = || [asked[0].load(Relaxed), asked[1].load(Relaxed)];
-        let start = counts();
-        let added = |delta: [usize; 2]| [start[0] + delta[0], start[1] + delta[1]];
+        // Count asks per access for models 0 and 1. In debug builds a
+        // dependent is asked twice (wake and refresh), even on cache hits.
+        // The source only gets a refresh.
+        let counts = || [asked[0].swap(0, Relaxed), asked[1].swap(0, Relaxed)];
+        counts();
+        let expected = |normal, debug| {
+            if cfg!(debug_assertions) {
+                debug
+            } else {
+                normal
+            }
+        };
         let access = |bus: &mut Bus, now: u64, address: u64, value: Option<u64>| {
             bus.access(&mut At(now), 0, 0, address, 4, value).unwrap();
             bus.changed_deadlines(now).collect::<Vec<_>>()
@@ -2524,25 +2582,34 @@ mod tests {
                 (3, Some(40 + port)),
             ]
         };
-        // A read of the undeclared model asks the declared ones nothing.
-        assert_eq!(access(&mut bus, 7, 0x4000, None), deadlines(20, 0));
-        assert_eq!(counts(), added([0, 0]));
+        // In debug builds a hit also asks the model. Only a miss replaces
+        // the cached answer, so distinguish them by advancing the clock.
+        let asked_at = |bus: &Bus| [ids[0], ids[1]].map(|id| bus.known.asked[id].unwrap().at);
+        assert_eq!(asked_at(&bus), [7, 7]);
+        // A read of the undeclared model reuses both declared answers.
+        assert_eq!(access(&mut bus, 8, 0x4000, None), deadlines(20, 0));
+        assert_eq!(asked_at(&bus), [7, 7]);
+        assert_eq!(counts(), expected([0, 0], [2, 2]));
         // Model 2 writes the port: model 1 lists it as an input.
-        assert_eq!(access(&mut bus, 7, 0x3000, Some(5)), deadlines(20, 5));
-        assert_eq!(counts(), added([0, 1]));
-        // A write to model 0 asks it again, and no other declared model.
-        assert_eq!(access(&mut bus, 7, 0x1000, Some(25)), deadlines(25, 5));
-        assert_eq!(counts(), added([1, 1]));
+        assert_eq!(access(&mut bus, 9, 0x3000, Some(5)), deadlines(20, 5));
+        assert_eq!(asked_at(&bus), [7, 9]);
+        assert_eq!(counts(), expected([0, 1], [2, 2]));
+        // A write to model 0 invalidates only its own answer.
+        assert_eq!(access(&mut bus, 10, 0x1000, Some(25)), deadlines(25, 5));
+        assert_eq!(asked_at(&bus), [10, 9]);
+        assert_eq!(counts(), expected([1, 0], [1, 2]));
         // Once the clock reaches an answer (model 0's 25, not model 1's 35),
         // that model is asked again.
         assert_eq!(access(&mut bus, 30, 0x4000, None), deadlines(25, 5));
+        assert_eq!(asked_at(&bus), [30, 9]);
         let reached = counts();
-        assert!(reached[0] > start[0] + 1);
-        assert_eq!(reached[1], start[1] + 1);
+        assert!(reached[0] > 0);
+        assert_eq!(reached[1], usize::from(cfg!(debug_assertions)) * 2);
         // Typed access to a model forgets every answer.
         bus.device_dyn_mut(ids[3]).unwrap();
-        assert_eq!(access(&mut bus, 30, 0x4000, None), deadlines(25, 5));
-        assert_eq!(counts()[1], reached[1] + 1);
+        assert_eq!(access(&mut bus, 31, 0x4000, None), deadlines(25, 5));
+        assert_eq!(asked_at(&bus), [31, 31]);
+        assert_eq!(counts()[1], if cfg!(debug_assertions) { 2 } else { 1 });
     }
     #[test]
     fn steady_deadlines_leave_marks_and_owner_deadlines_as_asking_every_model_does() {
@@ -2678,6 +2745,408 @@ mod tests {
             step(&mut sides, 30, &access(0x4000, None)),
             [(0, Some(100)), (1, Some(35)), (3, Some(45))]
         );
+    }
+    #[test]
+    fn projected_read_reuses_steady_deadlines_as_asking_every_model_does() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+        // The models of `declared_deadline_inputs_reuse_an_answer_until_an_input_changes`,
+        // each readable without advancing.
+        struct Model {
+            own: u64,
+            port: Option<Arc<AtomicU64>>,
+            writes_port: bool,
+            asked: Arc<AtomicUsize>,
+        }
+        impl Device for Model {
+            fn name(&self) -> &'static str {
+                "model"
+            }
+            fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+                0
+            }
+            fn read_without_advance(&self, _: u64, _: u8, _: u64) -> Option<u64> {
+                Some(7)
+            }
+            fn projected_value_until(
+                &self,
+                _: u64,
+                _: u8,
+            ) -> Option<fujimod_emulator_devices::bus::ReadValidity> {
+                Some(fujimod_emulator_devices::bus::ReadValidity {
+                    before: 200,
+                    countdown_expiry: None,
+                })
+            }
+            fn future_deadline_is_stable(&self) -> bool {
+                true
+            }
+            fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, value: u64) {
+                match &self.port {
+                    Some(port) if self.writes_port => port.store(value, Relaxed),
+                    _ => self.own = value,
+                }
+            }
+            fn next_deadline(&self, _: u64) -> Option<u64> {
+                self.asked.fetch_add(1, Relaxed);
+                let port = self.port.as_ref().map_or(0, |port| port.load(Relaxed));
+                (self.own != 0).then_some(self.own + port)
+            }
+        }
+        // One bus whose owner keeps the reported deadlines, so its projected
+        // reads reuse steady answers, and one that asks through `deadline`
+        // for every dependent; the same steps reach both.
+        let mut sides = [true, false].map(|keeps| {
+            let port = Arc::new(AtomicU64::new(0));
+            let asked = Arc::new(AtomicUsize::new(0));
+            let model = |own, port: Option<&Arc<AtomicU64>>, writes_port| Model {
+                own,
+                port: port.cloned(),
+                writes_port,
+                asked: asked.clone(),
+            };
+            let mut bus = Bus::new(Mode::Strict);
+            let ids = [
+                bus.register(0x1000, 4, Box::new(model(20, None, false))),
+                bus.register(0x2000, 4, Box::new(model(30, Some(&port), false))),
+                bus.register(0x3000, 4, Box::new(model(0, Some(&port), true))),
+                bus.register(0x4000, 4, Box::new(model(40, Some(&port), false))),
+            ]
+            .map(Result::unwrap);
+            for device in ids {
+                let sources = ids.iter().copied().filter(|&s| s != device).collect();
+                bus.native_dependencies(device, sources).unwrap();
+            }
+            bus.deadline_inputs(ids[0], vec![]).unwrap();
+            bus.deadline_inputs(ids[1], vec![ids[2]]).unwrap();
+            bus.deadline_inputs(ids[2], vec![]).unwrap();
+            if keeps {
+                bus.owner_keeps_deadlines();
+            }
+            (bus, vec![None; 4], asked)
+        });
+        type Side = (Bus, Vec<Option<u64>>, Arc<AtomicUsize>);
+        // The owner takes every deadline a refresh reports.
+        let refresh = |sides: &mut [Side; 2], now: u64| {
+            for (bus, kept, _) in sides.iter_mut() {
+                for (id, at) in bus.changed_deadlines(now) {
+                    kept[id] = at;
+                }
+            }
+        };
+        // The read, the marks and the visits must agree; the result is the
+        // read's value, source and validity.
+        let project = |sides: &mut [Side; 2], address: u64, at: u64| {
+            let mut seen = vec![];
+            for (bus, kept, _) in sides.iter_mut() {
+                let read = bus
+                    .project_read(address, 4, at, kept)
+                    .map(|read| (read.value, read.device, read.valid_before));
+                seen.push((read, bus.marks(), bus.visited.clone(), bus.wake_generation));
+            }
+            assert_eq!(seen[0], seen[1], "at {at}");
+            seen.remove(0).0
+        };
+        let access = |sides: &mut [Side; 2], now: u64, address: u64, value: u64| {
+            for (bus, _, _) in sides.iter_mut() {
+                bus.access(&mut At(now), 0, 0, address, 4, Some(value))
+                    .unwrap();
+            }
+        };
+        refresh(&mut sides, 7);
+        assert_eq!(sides[0].1, [Some(20), Some(30), None, Some(40)]);
+        assert_eq!(sides[0].0.known.steady, [true, true, true, false]);
+        assert_eq!(sides[1].0.known.steady, [false; 4]);
+        // A read of model 2 asks undeclared model 3 on both buses.
+        // Only debug checks ask steady models 0 and 1.
+        let before = sides[0].2.load(Relaxed);
+        assert_eq!(project(&mut sides, 0x3000, 8), Some((7, 2, 20)));
+        let check = usize::from(cfg!(debug_assertions));
+        assert_eq!(sides[0].2.load(Relaxed), before + 1 + 2 * check);
+        assert_eq!(project(&mut sides, 0x3000, 19), Some((7, 2, 20)));
+        // The clock reaches model 0's deadline: no answer is reused, the
+        // model is asked, and the read is declined as it is due.
+        assert!(!sides[0].0.known.steady_at(20));
+        assert_eq!(project(&mut sides, 0x3000, 20), None);
+        access(&mut sides, 20, 0x1000, 100);
+        // A touched model declines the read until the refresh.
+        assert_eq!(project(&mut sides, 0x3000, 20), None);
+        refresh(&mut sides, 20);
+        assert_eq!(project(&mut sides, 0x3000, 21), Some((7, 2, 30)));
+        // The port moves models 1 and 3. A refresh whose deadlines the owner
+        // did not take leaves model 1 steady with a deadline its owner does
+        // not have: the read still compares them and declines.
+        access(&mut sides, 21, 0x3000, 5);
+        for (bus, kept, _) in sides.iter_mut() {
+            let changed: Vec<_> = bus.changed_deadlines(21).collect();
+            assert!(changed.contains(&(1, Some(35))) && changed.contains(&(3, Some(45))));
+            assert_eq!(*kept, [Some(100), Some(30), None, Some(40)]);
+        }
+        assert!(sides[0].0.known.steady[1]);
+        assert_eq!(project(&mut sides, 0x3000, 22), None);
+        for (_, kept, _) in sides.iter_mut() {
+            kept[1] = Some(35);
+            kept[3] = Some(45);
+        }
+        assert_eq!(project(&mut sides, 0x3000, 22), Some((7, 2, 35)));
+        assert_eq!(project(&mut sides, 0x1000, 23), Some((7, 0, 35)));
+        // Every answer the read reuses is the one `deadline` gives, without
+        // ending steadiness. Only debug checks ask the model again.
+        let (bus, _, asked) = &mut sides[0];
+        let mut reused = 0;
+        for at in 0..60 {
+            let steady = bus.known.steady_at(at);
+            // From the latest steady answer (asked at 21) to the earliest
+            // deadline a steady node has had since the bound was last
+            // recomputed (model 1's former 30): the bound is conservative.
+            assert_eq!(steady, (21..30).contains(&at), "at {at}");
+            for id in 0..4 {
+                let Some(kept) = bus.known.steady_answer(steady, id) else {
+                    continue;
+                };
+                let state = (
+                    asked.load(Relaxed) + check,
+                    bus.known.steady.clone(),
+                    bus.known.ended,
+                );
+                assert_eq!(kept, bus.deadline(id, at), "node {id} at {at}");
+                assert_eq!(
+                    state,
+                    (
+                        asked.load(Relaxed),
+                        bus.known.steady.clone(),
+                        bus.known.ended
+                    )
+                );
+                reused += 1;
+            }
+        }
+        assert_eq!(reused, 9 * 3);
+        // The owner drops what it kept: nothing is steady, and the read
+        // declines on a deadline its owner no longer has.
+        for (bus, kept, _) in sides.iter_mut() {
+            kept.fill(None);
+            bus.owner_cleared_deadlines();
+        }
+        assert_eq!(project(&mut sides, 0x3000, 24), None);
+        // A typed access forgets every answer. With the deadlines back at
+        // their owner and nothing steady, each model is asked on both buses.
+        for (bus, kept, _) in sides.iter_mut() {
+            bus.device_dyn_mut(3).unwrap();
+            let _ = bus.changed_deadlines(24).count();
+            *kept = vec![Some(100), Some(35), None, Some(45)];
+        }
+        assert_eq!(sides[0].0.known.steady, [false; 4]);
+        assert_eq!(project(&mut sides, 0x3000, 25), Some((7, 2, 35)));
+        assert_eq!(project(&mut sides, 0x3000, 35), None);
+    }
+    #[test]
+    fn projected_read_validity_is_the_same_for_every_mix_of_stable_dependents() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        // A source whose value holds until `limit`, and dependents that say
+        // whether their future deadline is stable.
+        struct Model {
+            limit: Option<u64>,
+            stable: bool,
+            deadline: Option<u64>,
+            asked: Arc<AtomicUsize>,
+        }
+        impl Device for Model {
+            fn name(&self) -> &'static str {
+                "model"
+            }
+            fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+                0
+            }
+            fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, _: u64) {}
+            fn read_without_advance(&self, _: u64, _: u8, _: u64) -> Option<u64> {
+                Some(7)
+            }
+            fn projected_value_until(
+                &self,
+                _: u64,
+                _: u8,
+            ) -> Option<fujimod_emulator_devices::bus::ReadValidity> {
+                self.limit
+                    .map(|before| fujimod_emulator_devices::bus::ReadValidity {
+                        before,
+                        countdown_expiry: None,
+                    })
+            }
+            fn future_deadline_is_stable(&self) -> bool {
+                self.asked.fetch_add(1, Relaxed);
+                self.stable
+            }
+            fn next_deadline(&self, _: u64) -> Option<u64> {
+                self.deadline
+            }
+        }
+        let at = 10;
+        let deadlines = [Some(40), None, Some(30)];
+        // The source's own limit: none, already past, at the read, between
+        // the read and the deadlines, and after them.
+        for limit in [None, Some(5), Some(10), Some(20), Some(100)] {
+            for mix in 0..8 {
+                let stable = [mix & 1 != 0, mix & 2 != 0, mix & 4 != 0];
+                let asked = Arc::new(AtomicUsize::new(0));
+                let mut bus = Bus::new(Mode::Strict);
+                let source = bus
+                    .register(
+                        0x1000,
+                        4,
+                        Box::new(Model {
+                            limit,
+                            stable: true,
+                            deadline: None,
+                            asked: asked.clone(),
+                        }),
+                    )
+                    .unwrap();
+                let mut kept = vec![None];
+                for index in 0..3 {
+                    let id = bus
+                        .register(
+                            0x2000 + index as u64 * 0x1000,
+                            4,
+                            Box::new(Model {
+                                limit: None,
+                                stable: stable[index],
+                                deadline: deadlines[index],
+                                asked: asked.clone(),
+                            }),
+                        )
+                        .unwrap();
+                    bus.native_dependencies(id, vec![source]).unwrap();
+                    kept.push(deadlines[index]);
+                }
+                let _ = bus.changed_deadlines(0).count();
+                let before = bus.wake_generation;
+                let read = bus.project_read(0x1000, 4, at, &kept).unwrap();
+                // As asking every dependent in order gives it.
+                let mut expected = limit.unwrap_or(at);
+                for index in 0..3 {
+                    if !stable[index] {
+                        expected = at;
+                    } else if let Some(deadline) = deadlines[index] {
+                        expected = expected.min(deadline);
+                    }
+                }
+                assert_eq!(
+                    (read.value, read.device, read.valid_before),
+                    (7, source, expected),
+                    "limit {limit:?}, stable {stable:?}"
+                );
+                assert_eq!(bus.wake_generation, before + 1);
+                assert_eq!(bus.visited, [before + 1; 4]);
+                assert!(bus.touched.is_empty());
+                // No dependent is asked once the validity ends at the read.
+                let first_at = if limit.unwrap_or(at) == at {
+                    0
+                } else {
+                    stable
+                        .iter()
+                        .position(|stable| !stable)
+                        .map_or(3, |i| i + 1)
+                };
+                assert_eq!(asked.load(Relaxed), first_at);
+            }
+        }
+    }
+    #[test]
+    fn projected_read_validity_covers_steady_dependents_and_every_tick_in_it_reads_the_same() {
+        // Dependents that do not call their deadline stable. One declares
+        // what changes its deadline; the bus then knows the answer holds.
+        struct Model(Option<u64>);
+        impl Device for Model {
+            fn name(&self) -> &'static str {
+                "model"
+            }
+            fn read(&mut self, _: &mut Cx<'_>, _: u64, _: u8) -> u64 {
+                0
+            }
+            fn write(&mut self, _: &mut Cx<'_>, _: u64, _: u8, value: u64) {
+                self.0 = Some(value);
+            }
+            fn read_without_advance(&self, _: u64, _: u8, _: u64) -> Option<u64> {
+                Some(7)
+            }
+            fn projected_value_until(
+                &self,
+                _: u64,
+                _: u8,
+            ) -> Option<fujimod_emulator_devices::bus::ReadValidity> {
+                Some(fujimod_emulator_devices::bus::ReadValidity {
+                    before: 200,
+                    countdown_expiry: None,
+                })
+            }
+            fn next_deadline(&self, _: u64) -> Option<u64> {
+                self.0
+            }
+        }
+        // `declared`: which dependents declare their deadline inputs.
+        // `keeps`: whether the owner keeps deadlines, so they become steady.
+        let build = |declared: [bool; 2], keeps: bool| {
+            let mut bus = Bus::new(Mode::Strict);
+            let source = bus.register(0x1000, 4, Box::new(Model(None))).unwrap();
+            let first = bus.register(0x2000, 4, Box::new(Model(Some(60)))).unwrap();
+            let second = bus.register(0x3000, 4, Box::new(Model(Some(40)))).unwrap();
+            for (id, declared) in [(first, declared[0]), (second, declared[1])] {
+                bus.native_dependencies(id, vec![source]).unwrap();
+                if declared {
+                    bus.deadline_inputs(id, vec![]).unwrap();
+                }
+            }
+            if keeps {
+                bus.owner_keeps_deadlines();
+            }
+            let mut kept = vec![None; 3];
+            for (id, at) in bus.changed_deadlines(5) {
+                kept[id] = at;
+            }
+            assert_eq!(kept, [None, Some(60), Some(40)]);
+            (bus, kept)
+        };
+        let read = |bus: &mut Bus, kept: &[Option<u64>], at: u64| {
+            bus.project_read(0x1000, 4, at, kept)
+                .map(|read| (read.value, read.valid_before))
+        };
+        // Both steady: the validity reaches the earlier deadline.
+        let (mut bus, kept) = build([true, true], true);
+        assert_eq!(bus.known.steady, [false, true, true]);
+        assert_eq!(read(&mut bus, &kept, 10), Some((7, 40)));
+        // One undeclared, so asked and unstable: no validity past the read.
+        for declared in [[true, false], [false, true], [false, false]] {
+            let (mut bus, kept) = build(declared, true);
+            assert_eq!(read(&mut bus, &kept, 10), Some((7, 10)), "{declared:?}");
+        }
+        // Declared but not steady (the owner does not keep deadlines): asked.
+        let (mut bus, kept) = build([true, true], false);
+        assert_eq!(read(&mut bus, &kept, 10), Some((7, 10)));
+        // What the validity promises: a read at every tick inside it gives
+        // the same value, on this bus and on one that asks every model, and
+        // the first tick outside it is declined.
+        let (mut steady, kept) = build([true, true], true);
+        let (mut asking, _) = build([true, true], false);
+        let (_, before) = read(&mut steady, &kept, 10).unwrap();
+        assert_eq!(read(&mut asking, &kept, 10), Some((7, 10)));
+        for at in 10..before {
+            assert_eq!(read(&mut steady, &kept, at).map(|read| read.0), Some(7));
+            assert_eq!(read(&mut asking, &kept, at).map(|read| read.0), Some(7));
+            assert_eq!(steady.marks(), asking.marks());
+            assert_eq!(steady.visited, asking.visited);
+        }
+        assert_eq!(read(&mut steady, &kept, before), None);
+        assert_eq!(read(&mut asking, &kept, before), None);
+        // A change to a steady dependent ends its steadiness: until the
+        // refresh the read is declined, and after it the new deadline bounds
+        // the validity.
+        let (mut bus, mut kept) = build([true, true], true);
+        bus.access(&mut At(12), 0, 0, 0x3000, 4, Some(30)).unwrap();
+        assert_eq!(read(&mut bus, &kept, 13), None);
+        for (id, at) in bus.changed_deadlines(13) {
+            kept[id] = at;
+        }
+        assert_eq!(read(&mut bus, &kept, 14), Some((7, 30)));
     }
     /// A host at a chosen tick.
     struct At(u64);

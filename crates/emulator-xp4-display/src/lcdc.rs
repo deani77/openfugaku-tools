@@ -688,6 +688,44 @@ mod tests {
         assert!(h.reads.get() > 0);
     }
     #[test]
+    fn lcdc1_keeps_its_phase_edge_across_dma_writes_and_restarts() {
+        let (mut d, mut h) = picture();
+        let mut kept = d.next_deadline(0);
+        for now in 0..300 {
+            h.now = now;
+            if now == 105 {
+                // New pixels affect the next scanout, not when it runs.
+                h.ram[16] = 44;
+            }
+            assert_eq!(kept, d.next_deadline(now), "at {now}");
+            if kept == Some(now) {
+                let mut cx = Cx::new(&mut h, 0, 0, 0);
+                d.advance(&mut cx);
+                assert_eq!(cx.refusal(), None);
+                kept = d.next_deadline(now);
+            }
+            if matches!(now, 170 | 200) {
+                write(&mut d, &mut h, 0, 4, u64::from(now == 200));
+                kept = d.next_deadline(now);
+            }
+        }
+        assert_eq!(
+            h.edges,
+            [
+                (32, 117),
+                (80, 118),
+                (112, 117),
+                (160, 118),
+                (232, 117),
+                (280, 118)
+            ]
+        );
+        assert_eq!(h.images.len(), 3);
+        assert_ne!(h.images[0].rgba, h.images[1].rgba);
+        assert_eq!(h.images[1], h.images[2]);
+    }
+
+    #[test]
     fn unchanged_rows_reuse_the_image_and_changed_rows_compose_again() {
         let (mut d, mut h) = picture();
         for at in [80, 160] {
@@ -903,6 +941,57 @@ mod tests {
         e.restore_checkpoint(&saved).unwrap();
         assert_eq!(e.state.timing, d.state.timing);
     }
+    #[test]
+    fn lcdc0_keeps_its_phase_edge_while_the_other_output_changes() {
+        let clock = FrameClock::default();
+        let mut d = Lcdc::new(0xfff7a000, 2, [112, 113], Layouts::default())
+            .unwrap()
+            .with_frame_clock(20, clock.clone())
+            .unwrap();
+        let mut h = Clock::default();
+        let mut kept = d.next_deadline(0);
+        for now in 0..80 {
+            h.now = now;
+            // Only this output's own timing sets the phase lengths.
+            clock.lock().unwrap()[1] = (now % 2 == 0).then_some((now + 1, 11));
+            assert_eq!(kept, d.next_deadline(now), "at {now}");
+            if kept == Some(now) {
+                let mut cx = Cx::new(&mut h, 0, 0, 0);
+                d.advance(&mut cx);
+                assert_eq!(cx.refusal(), None);
+                kept = d.next_deadline(now);
+            }
+            // Change the active height and total in separate writes.
+            for (tick, offset, value) in [
+                (1, 0x10, 4),
+                (2, 0x14, 4),
+                (3, 0x1c, 4),
+                (4, 0x20, 0x10003),
+                (5, 4, 1),
+                (15, 0x20, 0x10001),
+                (22, 0x1c, 2),
+                (38, 4, 0),
+                (45, 4, 1),
+            ] {
+                if now == tick {
+                    write(&mut d, &mut h, 0, offset, value);
+                    kept = d.next_deadline(now);
+                }
+            }
+        }
+        assert_eq!(
+            h.edges,
+            [
+                (20, 112),
+                (25, 113),
+                (35, 112),
+                (55, 112),
+                (65, 113),
+                (75, 112)
+            ]
+        );
+    }
+
     #[test]
     fn second_channel_publishes_scanout_with_declared_plane_layouts() {
         let layouts = Layouts {

@@ -678,6 +678,149 @@ fn touch_chip_report_is_read_through_a_full_bus_transaction() {
     assert!(cx.refusal().is_some());
     assert_eq!(m.save(), old);
 }
+/// At a tick before the model's deadline: the deadline is the same from
+/// every tick up to it, absent stays absent, and advancing changes nothing.
+fn assert_future_deadline_holds(m: &mut ByteI2c, h: &mut TestHost, now: u64) -> bool {
+    let deadline = m.next_deadline(now);
+    if deadline.is_some_and(|at| at <= now) {
+        return false;
+    }
+    let last = deadline.map_or(now + 2000, |at| at - 1);
+    for asked in (now..=last).step_by(7).chain([last]) {
+        assert_eq!(
+            m.next_deadline(asked),
+            deadline,
+            "asked at {asked} from {now}"
+        );
+    }
+    let before = m.save();
+    advance(m, h, now);
+    assert_eq!(m.save(), before, "at {now}");
+    assert_eq!(m.next_deadline(now), deadline, "at {now}");
+    true
+}
+#[test]
+fn a_future_deadline_holds_until_the_bus_reaches_it() {
+    let mut m = model(Peer::Touch(touch_profile()));
+    assert!(m.future_deadline_is_stable());
+    let mut h = TestHost::default();
+    advance(&mut m, &mut h, 0);
+    init(&mut m, &mut h);
+    touch_write(&mut m, &mut h, 0x1c00, 2);
+    let base = h.now;
+    // Idle, a queued press and release, a byte phase in flight, a report
+    // waiting to be read, and the chip's own sample and long-press ticks.
+    touch(&mut m).press(base + 300, 5, 6).unwrap();
+    touch(&mut m).release(base + 2400, 5, 6).unwrap();
+    let (mut held, mut reached) = (0, 0);
+    for now in base..base + 6000 {
+        if now == base + 100 || now == base + 350 {
+            // Start a byte phase and leave it pending.
+            h.now = now;
+            write(&mut m, &mut h, 16, 0xaa);
+            write(&mut m, &mut h, 4, 0x52);
+            assert!(m.state.pending.is_some());
+        }
+        if now == base + 150 || now == base + 400 {
+            h.now = now;
+            write(&mut m, &mut h, 4, 0x02);
+        }
+        if assert_future_deadline_holds(&mut m, &mut h, now) {
+            held += 1;
+        } else {
+            advance(&mut m, &mut h, now);
+            reached += 1;
+        }
+    }
+    assert!(held > 5000 && reached >= 4, "{held} {reached}");
+    // The power-up edge and the press.
+    assert!(h.raised.len() >= 2);
+    // A bus without a touch chip: only byte phases.
+    let mut m = model(peer());
+    let mut h = TestHost::default();
+    init(&mut m, &mut h);
+    for now in h.now..h.now + 200 {
+        if now % 40 == 5 {
+            h.now = now;
+            write(&mut m, &mut h, 16, 0x60);
+            write(&mut m, &mut h, 4, 0x52);
+            assert!(m.state.pending.is_some());
+        }
+        if now % 40 == 30 {
+            h.now = now;
+            write(&mut m, &mut h, 4, 0x02);
+        }
+        if !assert_future_deadline_holds(&mut m, &mut h, now) {
+            advance(&mut m, &mut h, now);
+        }
+    }
+}
+#[test]
+fn a_touch_input_can_preempt_a_kept_byte_deadline() {
+    let mut m = model(Peer::Touch(touch_profile()));
+    let mut h = TestHost::default();
+    advance(&mut m, &mut h, 0);
+    init(&mut m, &mut h);
+    touch_write(&mut m, &mut h, 0x1c00, 2);
+    let base = h.now;
+    let mut kept = m.next_deadline(base);
+    let mut fired = Vec::new();
+    for now in base..base + 120 {
+        h.now = now;
+        assert_eq!(kept, m.next_deadline(now), "at {now}");
+        match now - base {
+            3 => {
+                write(&mut m, &mut h, 16, 0xaa);
+                write(&mut m, &mut h, 4, 0x52);
+                kept = m.next_deadline(now);
+                assert_eq!(kept, Some(base + 10));
+            }
+            5 => {
+                // Queue a press through the same input capability as the board.
+                use fujimod_emulator_devices::parts::touch_input::{ContactInput, Phase};
+                m.touch_panel_mut()
+                    .unwrap()
+                    .touch(
+                        now,
+                        &[
+                            ContactInput {
+                                tick: base + 7,
+                                contact: 0,
+                                phase: Phase::Down,
+                                x: 5,
+                                y: 6,
+                            },
+                            ContactInput {
+                                tick: base + 60,
+                                contact: 0,
+                                phase: Phase::Up,
+                                x: 5,
+                                y: 6,
+                            },
+                        ],
+                    )
+                    .unwrap();
+                kept = m.next_deadline(now);
+                assert_eq!(kept, Some(base + 7));
+            }
+            15 => {
+                write(&mut m, &mut h, 4, 0x02);
+                kept = m.next_deadline(now);
+            }
+            _ => {}
+        }
+        if kept == Some(now) {
+            fired.push(now - base);
+            advance(&mut m, &mut h, now);
+            kept = m.next_deadline(now);
+        }
+        assert_eq!(kept, m.next_deadline(now), "after tick {now}");
+    }
+    assert!(fired.starts_with(&[7, 10]), "{fired:?}");
+    assert!(fired.contains(&60) && m.state.pending.is_none());
+    assert!(h.raised.len() >= 2);
+}
+
 #[test]
 fn touch_chip_input_ready_interrupt_is_raised_at_the_deadline() {
     let mut m = model(Peer::Touch(touch_profile()));

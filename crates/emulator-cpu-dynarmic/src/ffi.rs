@@ -16,6 +16,7 @@ pub enum DynarmicExitReason {
     Error = 9,
     Replay = 10,
     InterruptRecheck = 11,
+    Unpredictable = 12,
 }
 
 #[repr(C)]
@@ -71,6 +72,7 @@ pub struct DynarmicCallbacks {
     pub inline_read32: *mut DynarmicDirectRead,
     pub batch_instruction: extern "C" fn(u32) -> u32,
     pub thumb_batch_instruction: unsafe extern "C" fn(*mut c_void, u32) -> ThumbBatchInstruction,
+    pub a32_thumb_batch_instruction: extern "C" fn(u32) -> u64,
     pub is_counted_loop: extern "C" fn(u32, u32, u32, u32) -> bool,
     pub guard_transfer: unsafe extern "C" fn(*mut c_void, u32, u32) -> bool,
     pub guard_thumb_transfer: unsafe extern "C" fn(*mut c_void, u32, u32),
@@ -85,11 +87,12 @@ pub struct DynarmicCallbacks {
     pub read: unsafe extern "C" fn(*mut c_void, u32, u32) -> u64,
     pub timed_read32: unsafe extern "C" fn(*mut c_void, u32, u64) -> u32,
     pub write: unsafe extern "C" fn(*mut c_void, u32, u32, u64),
+    pub write_exclusive: unsafe extern "C" fn(*mut c_void, u32, u32, u64, u64, *mut bool) -> bool,
     pub observe_write: unsafe extern "C" fn(*mut c_void, u32, u32),
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DynarmicMemoryControl {
     pub sctlr: u32,
     pub ttbr0: u32,
@@ -101,6 +104,12 @@ pub struct DynarmicMemoryControl {
     pub cpacr: u32,
 }
 
+#[repr(C)]
+pub struct DynarmicReplayState {
+    pub pc: u32,
+    pub cpsr: u32,
+}
+
 pub enum DynarmicInstance {}
 
 unsafe extern "C" {
@@ -108,9 +117,13 @@ unsafe extern "C" {
         callbacks: *const DynarmicCallbacks,
         thumb_only: bool,
         rprofile: bool,
+        code_cache_bytes: usize,
     ) -> *mut DynarmicInstance;
+    pub fn dynarmic_code_cache_bytes(inst: *const DynarmicInstance) -> usize;
+    pub fn dynarmic_block_translations(inst: *const DynarmicInstance) -> u64;
     pub fn dynarmic_destroy(inst: *mut DynarmicInstance);
     pub fn dynarmic_set_translation_context(inst: *mut DynarmicInstance, value: u32);
+    pub fn dynarmic_set_single_blocks(inst: *mut DynarmicInstance, enabled: bool);
     pub fn dynarmic_set_native_loop_acceleration(inst: *mut DynarmicInstance, enabled: bool);
     pub fn dynarmic_enable_thumb_access_fusion(inst: *mut DynarmicInstance);
     pub fn dynarmic_observe_stores(inst: *mut DynarmicInstance, enabled: bool);
@@ -161,6 +174,7 @@ unsafe extern "C" {
     ) -> DynarmicExitReason;
     pub fn dynarmic_step(inst: *mut DynarmicInstance, executed: *mut u64) -> DynarmicExitReason;
     pub fn dynarmic_abort_access(inst: *mut DynarmicInstance);
+    pub fn dynarmic_take_control_change(inst: *mut DynarmicInstance) -> bool;
     pub fn dynarmic_memory_control(
         inst: *mut DynarmicInstance,
         control: *mut DynarmicMemoryControl,
@@ -169,6 +183,8 @@ unsafe extern "C" {
     pub fn dynarmic_set_watched_pcs(inst: *mut DynarmicInstance, pcs: *const u32, count: usize);
     pub fn dynarmic_clear_cache(inst: *mut DynarmicInstance);
     pub fn dynarmic_invalidate_cache(inst: *mut DynarmicInstance, vaddr: u32, length: usize);
+    pub fn dynarmic_replay_state(inst: *mut DynarmicInstance) -> DynarmicReplayState;
+    pub fn dynarmic_finish_load(inst: *mut DynarmicInstance, reg: u32, value: u32, next: u32);
     pub fn dynarmic_get_reg(inst: *mut DynarmicInstance, reg: u32) -> u32;
     pub fn dynarmic_set_reg(inst: *mut DynarmicInstance, reg: u32, val: u32);
     pub fn dynarmic_get_s(inst: *mut DynarmicInstance, reg: u32) -> u32;
@@ -194,5 +210,6 @@ unsafe extern "C" {
     ) -> u32;
     pub fn dynarmic_get_cpacr_guest_view(inst: *mut DynarmicInstance) -> u32;
     pub fn dynarmic_set_cache_ids(inst: *mut DynarmicInstance, l1d: u32, l1i: u32, l2: u32);
+    pub fn dynarmic_set_owner_exclusives(inst: *mut DynarmicInstance, enabled: bool);
     pub fn dynarmic_set_check_cycle_budget(inst: *mut DynarmicInstance, enabled: bool);
 }

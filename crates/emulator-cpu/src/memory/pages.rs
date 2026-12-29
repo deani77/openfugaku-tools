@@ -165,10 +165,13 @@ impl Tracker {
                 .collect(),
         });
     }
-    fn set_base(&self, image: &Image) {
+    fn clear_dirty(&self) {
         for flag in self.dirty.iter() {
             flag.store(0, Ordering::Relaxed);
         }
+    }
+    fn set_base(&self, image: &Image) {
+        self.clear_dirty();
         *self.base.borrow_mut() = Some(image.clone());
     }
     /// # Safety
@@ -199,33 +202,72 @@ impl Tracker {
         }
     }
 
+    /// Read every page without advancing the dirty-tracking baseline. An
+    /// inspection does not re-arm CPU observers, so cached writable entries
+    /// must keep their dirty bits until the next real checkpoint.
+    /// # Safety
+    /// All processors and DMA writers must be stopped.
+    pub unsafe fn inspect_backing(&self, backing: &super::Backing) -> Image {
+        assert_eq!(self.len, backing.len());
+        unsafe { self.read_all(|offset| backing.resident(offset).map(|p| p.cast_const())) }
+    }
+
     unsafe fn capture_with(
         &self,
         tracked: bool,
         page_at: impl Fn(usize) -> Result<*const u8, u8>,
     ) -> Image {
-        let previous = self.base.borrow();
-        let mut pages = Vec::with_capacity(self.len.div_ceil(PAGE_BYTES));
-        for offset in (0..self.len).step_by(PAGE_BYTES) {
-            let index = offset / PAGE_BYTES;
-            let size = PAGE_BYTES.min(self.len - offset);
-            let old = previous.as_ref().and_then(|p| p.pages.get(index));
-            if let Some(old) = old.filter(|_| tracked && !self.dirty(index)) {
-                pages.push(old.clone());
-                continue;
+        if tracked && let Some(image) = self.base.borrow_mut().as_mut() {
+            // The initial fill directory is ours alone. Reuse it until a
+            // retained keyframe needs the previous version of a changed page.
+            for (word, flag) in self.dirty.iter().enumerate() {
+                let mut bits = flag.load(Ordering::Relaxed);
+                while bits != 0 {
+                    let index = word * 64 + bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let Some(old) = image.pages.get(index) else {
+                        break; // mark_all also sets the unused tail bits.
+                    };
+                    let page = unsafe { self.read_page(index, Some(old), &page_at) };
+                    if !Arc::ptr_eq(old, &page) {
+                        Arc::make_mut(&mut image.pages)[index] = page;
+                    }
+                }
             }
-            pages.push(match page_at(offset) {
-                Ok(pointer) => retain(old, unsafe { std::slice::from_raw_parts(pointer, size) }),
-                Err(fill) => uniform(fill).clone(),
-            });
+            self.clear_dirty();
+            return image.clone();
         }
-        let image = Image {
-            len: self.len,
-            pages: pages.into(),
-        };
-        drop(previous);
+        let image = unsafe { self.read_all(page_at) };
         self.set_base(&image);
         image
+    }
+
+    unsafe fn read_page(
+        &self,
+        index: usize,
+        old: Option<&Arc<Page>>,
+        page_at: &impl Fn(usize) -> Result<*const u8, u8>,
+    ) -> Arc<Page> {
+        let offset = index * PAGE_BYTES;
+        let size = PAGE_BYTES.min(self.len - offset);
+        match page_at(offset) {
+            Ok(pointer) => retain(old, unsafe { std::slice::from_raw_parts(pointer, size) }),
+            Err(fill) => uniform(fill).clone(),
+        }
+    }
+
+    unsafe fn read_all(&self, page_at: impl Fn(usize) -> Result<*const u8, u8>) -> Image {
+        let previous = self.base.borrow();
+        let pages = (0..self.len.div_ceil(PAGE_BYTES))
+            .map(|index| {
+                let old = previous.as_ref().and_then(|p| p.pages.get(index));
+                unsafe { self.read_page(index, old, &page_at) }
+            })
+            .collect();
+        Image {
+            len: self.len,
+            pages,
+        }
     }
 
     /// # Safety
@@ -316,6 +358,32 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspection_preserves_dirty_pages_and_capture_reuses_the_fill_directory() {
+        let ram = crate::memory::Backing::zeros(PAGE_BYTES * 65 + 7);
+        let tracker = Tracker::new(ram.len());
+        tracker.assume_uniform(0);
+        let directory = tracker.base.borrow().as_ref().unwrap().pages.as_ptr();
+        let offset = ram.len() - 1;
+        tracker.mark(offset, 1).unwrap();
+        unsafe { ram.as_ptr().add(offset).write(1) };
+        let observed = unsafe { tracker.inspect_backing(&ram) };
+        // A cached CPU store on the same page need not mark it again.
+        unsafe { ram.as_ptr().add(offset).write(2) };
+        let first = unsafe { tracker.capture_backing(&ram, false) };
+        assert_eq!(first.pages.as_ptr(), directory);
+        assert_eq!(observed.page(65).unwrap()[6], 1);
+        assert_eq!(first.page(65).unwrap()[6], 2);
+        let all = tracker
+            .observer(NonNull::new(ram.as_ptr()).unwrap())
+            .unwrap();
+        unsafe { all.mark_all().unwrap() };
+        unsafe { ram.as_ptr().add(offset).write(3) };
+        let next = unsafe { tracker.capture_backing(&ram, false) };
+        assert_eq!(first.page(65).unwrap()[6], 2);
+        assert_eq!(next.page(65).unwrap()[6], 3);
+        assert_eq!(first.shared_pages(&next), 65);
+    }
     #[test]
     fn a_uniform_backing_reads_only_flagged_pages_at_its_first_capture() {
         let mut ram = vec![0xff; PAGE_BYTES * 2 + 7];

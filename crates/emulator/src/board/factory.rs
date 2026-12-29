@@ -1,7 +1,9 @@
 //! Checked construction and memory ownership for every execution backend.
 use super::{Board, InterruptMap, bus::Bus, domain::DomainAttachment, set, windows::WindowTicks};
 use fujimod_catalog_configuration::{RunCpuBackend, RunEngine};
-use fujimod_emulator_cpu::{Cpu, Model, Register, memory::Backing, timeline::Ratio};
+use fujimod_emulator_cpu::{
+    Cpu, Model, Register, code::TranslatedCodeMegabytes, memory::Backing, timeline::Ratio,
+};
 use fujimod_emulator_cpu_unicorn::Library;
 use fujimod_emulator_cpu_unicorn::aprofile::{CoherenceDomain, CoherenceOptions};
 use std::num::NonZeroU64;
@@ -103,6 +105,7 @@ impl Default for ExecutionOptions {
 pub struct Options {
     pub engine: RunEngine,
     translation_cache_size_bytes: Option<u32>,
+    translated_code_megabytes: Option<TranslatedCodeMegabytes>,
     epoch: Option<(u64, Vec<u64>)>,
     ram_fill: Option<u8>,
     coherence: Option<CoherenceOptions>,
@@ -117,6 +120,7 @@ impl Options {
         Self {
             engine,
             translation_cache_size_bytes: None,
+            translated_code_megabytes: None,
             epoch: None,
             ram_fill: None,
             coherence: None,
@@ -165,6 +169,12 @@ impl Options {
     /// Set a smaller cache for focused tests.
     pub fn with_translation_cache_size_bytes(mut self, bytes: u32) -> Self {
         self.translation_cache_size_bytes = Some(bytes);
+        self
+    }
+
+    /// Set the host code store for each Dynarmic Cortex-A7 on this board.
+    pub fn with_translated_code_megabytes(mut self, size: TranslatedCodeMegabytes) -> Self {
+        self.translated_code_megabytes = Some(size);
         self
     }
 
@@ -491,6 +501,7 @@ impl Engines {
                     core.set_armv7a_owner_exclusives(true)?;
                     return Ok(Box::new(core));
                 }
+                let translated_code_megabytes = options.translated_code_megabytes;
                 if options.parallel_window_ticks.is_some() {
                     let tracker = ram.code_tracker.clone();
                     let domain = memory.shared().exclusive_domain();
@@ -503,9 +514,7 @@ impl Engines {
                                 Model::CortexA7,
                                 memory.shared(),
                                 move |pins, pause| {
-                                    let cpu = fujimod_emulator_cpu_dynarmic::Core::new_with_code_tracker(
-                                        model, tracker,
-                                    )?;
+                                    let cpu = Core::new_a7(tracker, translated_code_megabytes)?;
                                     if unreported_writes {
                                         cpu.enable_unreported_writes();
                                     }
@@ -556,8 +565,11 @@ impl Engines {
                         )?,
                     ));
                 }
-                let cpu =
-                    fujimod_emulator_cpu_dynarmic::Core::new_with_code_tracker(model, tracker)?;
+                let cpu = if model == Model::CortexA7 {
+                    Core::new_a7(tracker, translated_code_megabytes)?
+                } else {
+                    Core::new_with_code_tracker(model, tracker)?
+                };
                 if unreported_writes {
                     cpu.enable_unreported_writes();
                 }
@@ -1031,11 +1043,9 @@ impl Graph {
         };
         let shared_memory = fujimod_emulator_cpu_unicorn::memory::SharedMemory::default();
         let engines = Engines::new(&self, &options, &ram, &shared_memory)?;
-        ram.checkpoint_all_pages = options.dynarmic_a64
-            || self
-                .processors
-                .iter()
-                .any(|p| p.cpu_backend == RunCpuBackend::Dynarmic && p.model == Model::CortexA7);
+        // A64 native stores bypass dirty tracking. A32 observers instead
+        // gate inline writes on the first tracked store to each page.
+        ram.checkpoint_all_pages = options.dynarmic_a64;
         ram.all_code_writers_report = true;
         ram.window_dma_tracking =
             options.parallel_window_ticks.is_some() && options.engine == RunEngine::Unicorn;

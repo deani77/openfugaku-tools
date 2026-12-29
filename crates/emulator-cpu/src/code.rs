@@ -1,4 +1,4 @@
-//! Code tracking by host backing address, shared by CPU backends.
+//! Host translation storage and code tracking by backing address.
 
 use crate::RunExitSignal;
 use std::ptr;
@@ -6,6 +6,27 @@ use std::sync::{
     Arc, Weak,
     atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*},
 };
+
+/// Per-core Cortex-A7 host code capacity. Dynarmic's A32 config recommends
+/// at least 8 MiB (including the prelude and x64 constant pool). Arm64
+/// branches limit the entire store to 128 MiB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TranslatedCodeMegabytes(u8);
+
+impl TranslatedCodeMegabytes {
+    pub const MIN: u64 = 8;
+    pub const MAX: u64 = 128;
+
+    pub fn new(value: u64) -> Option<Self> {
+        (Self::MIN..=Self::MAX)
+            .contains(&value)
+            .then_some(Self(value as u8))
+    }
+
+    pub fn bytes(self) -> usize {
+        usize::from(self.0) * 1024 * 1024
+    }
+}
 
 const PAGE: usize = 4096;
 const WORD: usize = 4;

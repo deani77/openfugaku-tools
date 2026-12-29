@@ -5,6 +5,8 @@
 #include "dynarmic/interface/exclusive_monitor.h"
 #include "dynarmic/frontend/A32/a32_ir_emitter.h"
 #include "dynarmic/frontend/A32/a32_types.h"
+#include "dynarmic/frontend/A32/translate/a32_translate.h"
+#include "dynarmic/ir/opcodes.h"
 #include "dynarmic/ir/basic_block.h"
 #include "dynarmic/ir/cond.h"
 #include <memory>
@@ -308,6 +310,7 @@ public:
     static void ExecuteFpexc(std::uint64_t ctx, std::uint64_t word, std::uint64_t val);
 
     bool PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) override;
+    bool PreA32ThumbCodeReadHook(VAddr pc, IREmitter& ir, bool entry);
 
     std::uint8_t* ram_read_ptr(VAddr vaddr, size_t size) const;
     std::uint8_t* ram_write_ptr(VAddr vaddr, size_t size) const;
@@ -360,8 +363,10 @@ public:
         }
         if (ticks_remaining > remaining_ticks)
             return MemoryRead32(address);
+        // An owned exclusive may already have settled part of this run.
+        const auto elapsed = executed_ticks + (remaining_ticks - ticks_remaining);
         [[maybe_unused]] CallbackMxcsr mxcsr;
-        return callbacks.timed_read32(callbacks.user_data, address, remaining_ticks - ticks_remaining);
+        return callbacks.timed_read32(callbacks.user_data, address, elapsed);
     }
 
     void MemoryWrite32(VAddr address, std::uint32_t value) override {
@@ -394,6 +399,17 @@ public:
 
     template <typename T>
     bool write_exclusive_impl(VAddr address, T value, T expected) {
+        // Serial A7 accesses must expose both bus cycles even on mismatch.
+        // Other profiles and parallel RAM retain their native CAS path.
+        bool handled = false;
+        bool success = false;
+        {
+            // A handled store can reach a device. The native RAM path below needs no guard.
+            [[maybe_unused]] CallbackMxcsr mxcsr;
+            success = callbacks.write_exclusive(
+                callbacks.user_data, address, sizeof(T), value, expected, &handled);
+        }
+        if (handled) return success;
         if (auto* p = ram_write_ptr(address, sizeof(T))) {
             if ((reinterpret_cast<uintptr_t>(p) & (sizeof(T) - 1)) == 0) {
                 return std::atomic_ref<T>(*reinterpret_cast<T*>(p))
@@ -466,6 +482,7 @@ private:
     std::optional<PrefetchedCode> prefetched_code;
     bool compiled_multiple_transfer = false;
     bool compiled_thumb_access = false;
+    bool compiled_a32_thumb_tail = false;
     DynarmicCallbacks callbacks;
     DynarmicInstance* instance;
     std::uint64_t remaining_ticks = 0;
@@ -493,12 +510,20 @@ struct DynarmicInstance {
     size_t fastmem_size = 0;
 
     UserConfig conf;
+    uint64_t block_translations = 0;
     const volatile uint8_t* store_guard = nullptr;
     bool observe_stores = false;
     bool guard_transfer_pending = false;
     uint32_t translation_context = 0;
+    // A7 native blocks cannot write CP15 or switch privilege. Single
+    // steps can do both (including direct MCR/MCRR writes into regs).
+    // The other writers are setters and snapshot restore on this thread.
+    bool control_changed = true;
+    // Blocks of the current descriptors hold one A32 instruction each.
+    bool single_blocks = false;
     uint32_t exclusive_result = 0;
     bool exclusive_replay = false;
+    bool owner_exclusives = false;
 
     ~DynarmicInstance() {
         jit.reset();
@@ -733,10 +758,20 @@ extern "C" void fujimod_dynarmic_exclusive(std::uint64_t ctx, std::uint64_t word
 // Outside the 24-bit guest SVC immediate range.
 constexpr uint32_t exit_before_instruction = 0x01000000;
 constexpr uint32_t exit_recheck_irq = 0x01000001;
+constexpr uint32_t check_exclusive_budget = 0x01000002;
 constexpr uint32_t max_thumb_block_instructions = 24;
 // A block's slow paths follow it. An AArch64 host branches to them with a 32 KiB
 // range, which a run of 512 memory accesses exceeds.
 constexpr uint32_t max_arm_block_instructions = 256;
+// The translation context is five bits of every location descriptor. The
+// host numbers its contexts below this bit, which marks descriptors whose
+// A32 blocks end after one instruction: such a block fits any budget.
+constexpr uint32_t single_blocks_context = 16;
+
+static void ApplyTranslationContext(DynarmicInstance* inst) {
+    inst->jit->SetTranslationContext(
+        inst->translation_context | (inst->single_blocks ? single_blocks_context : 0u));
+}
 std::optional<Dynarmic::IR::A32CountedShift> UserCallbacksImpl::MatchCountedShift(VAddr pc, uint32_t first) {
     using Dynarmic::IR::A32CountedShift;
     constexpr uint32_t bytes = A32CountedShift::instruction_count * 4;
@@ -913,9 +948,24 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         }
         return true;
     }
-    if (entry) compiled_multiple_transfer = false;
-    const auto word = thumb ? std::nullopt : ReadCheckedCode(pc);
-    if (word && instance->loop_acceleration) {
+    if (entry) {
+        ++instance->block_translations;
+        compiled_multiple_transfer = false;
+    }
+    // A block ends at the top of the address space: one that ran on to
+    // address zero would cover an empty range, which no code change and no
+    // new watch could find again.
+    if (!entry && pc < start.PC()) {
+        ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+        return false;
+    }
+    if (thumb) return PreA32ThumbCodeReadHook(pc, ir, entry);
+    // The descriptor, not the instance, says how this block is cut: it is
+    // what the block is cached and linked under.
+    const bool single = ((ir.block.Location().Value() >> 35) & single_blocks_context) != 0;
+    const auto word = ReadCheckedCode(pc);
+    // The matched loops cover a fixed number of words from their entry.
+    if (word && instance->loop_acceleration && !single && pc < 0xffffff00u) {
         if (auto counted_shift = MatchCountedShift(pc, *word)) {
             if (!entry) {
                 // Give the loop its own entry even when ordinary execution
@@ -958,7 +1008,7 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
         }
     }
     if (!entry) {
-        if (pc - start.PC() < max_arm_block_instructions * 4) {
+        if (!single && pc - start.PC() < max_arm_block_instructions * 4) {
             if (kind == 1) return consume_word();
             if (kind == 2 && !compiled_multiple_transfer
                 && (*word & (1 << 21)) == 0
@@ -982,6 +1032,13 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     }
     if (kind == 12) {
         const auto next = ir.current_location.AdvancePC(4);
+        // CallSupervisor settles the ticks preceding this one-word block.
+        // Even a failed condition spends an entry, so let the exclusive
+        // callback test the predicate after the budget check.
+        const bool check_budget = instance->owner_exclusives && instance->conf.check_cycle_budget;
+        if (check_budget) {
+            ir.CallSupervisor(ir.Imm32(check_exclusive_budget));
+        }
         if (*word == 0xf57ff01fu) {
             ir.BranchWritePC(ir.Imm32(next.PC()));
             ir.CallHostFunction(&fujimod_dynarmic_exclusive,
@@ -994,7 +1051,7 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
             return false;
         }
         const auto cond = static_cast<Dynarmic::IR::Cond>(*word >> 28);
-        if (cond != Dynarmic::IR::Cond::AL) {
+        if (!check_budget && cond != Dynarmic::IR::Cond::AL) {
             ir.block.SetCondition(cond);
             ir.block.SetConditionFailedLocation(next);
             ir.block.ConditionFailedCycleCount() = 1;
@@ -1122,6 +1179,101 @@ bool UserCallbacksImpl::PreCodeReadHook(bool thumb, VAddr pc, IREmitter& ir) {
     return false;
 }
 
+// Whether the translator refuses `instruction` (halfwords in memory order)
+// at `location`: an undefined or unpredictable encoding, or a hint it hands
+// to the embedder. It raises those with the PC and ITSTATE already past the
+// instruction, which a block cannot take back; a step can.
+//
+// The trial runs with the translator's default options, not the configured
+// ones. Today they differ in the architecture version only, which selects
+// how ARM-state writes to the PC are emitted and never whether an
+// exception is raised; a fork that decodes by version needs the trial to
+// take the configured options. Each trial also allocates a block's
+// instruction pool, at translation time only.
+static bool TranslatorRaises(LocationDescriptor location, std::uint32_t instruction) {
+    Dynarmic::IR::Block scratch{location};
+    Dynarmic::A32::TranslateSingleInstruction(scratch, location, instruction);
+    return std::any_of(scratch.begin(), scratch.end(), [](const auto& inst) {
+        return inst.GetOpcode() == Dynarmic::IR::Opcode::A32ExceptionRaised;
+    });
+}
+
+// Thumb on an ARMv7-A core. A block holds plain instructions and:
+// - at its entry, one single access or one guarded multiple transfer;
+// - after it, at most one single access, which is the block's last
+//   instruction: the emitters know one prefix length per Thumb block, and an
+//   access that replays retires exactly the instructions before it.
+// Everything else exits before the instruction, to the step path.
+bool UserCallbacksImpl::PreA32ThumbCodeReadHook(VAddr pc, IREmitter& ir, bool entry) {
+    const LocationDescriptor start{ir.block.Location()};
+    const auto end_block = [&] {
+        if (entry) {
+            ir.BranchWritePC(ir.Imm32(pc));
+            ir.CallSupervisor(ir.Imm32(exit_before_instruction));
+            ir.SetTerm(Dynarmic::IR::Term::CheckHalt{Dynarmic::IR::Term::ReturnToDispatch{}});
+        } else {
+            ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+        }
+        return false;
+    };
+    if (entry) compiled_a32_thumb_tail = false;
+    if (compiled_a32_thumb_tail || pc - start.PC() >= max_thumb_block_instructions * 2) return end_block();
+    if (!instance->watched_pcs.empty()
+        && std::binary_search(instance->watched_pcs.begin(), instance->watched_pcs.end(),
+            static_cast<std::uint32_t>(pc))) {
+        return end_block();
+    }
+    const VAddr aligned = pc & ~3u;
+    const auto word = ReadCheckedCode(aligned);
+    if (!word) return end_block();
+    const auto first = static_cast<uint16_t>(*word >> ((pc & 2) * 8));
+    const bool wide = first >= 0xe800;
+    // The second halfword of a wide instruction at an odd halfword is in the
+    // next word, which may be on another page. The step path takes its abort.
+    const auto next_word = wide && (pc & 2) ? ReadCheckedCode(aligned + 4) : std::nullopt;
+    uint32_t instruction = first;
+    if (wide) {
+        // No block holds an instruction whose halfwords are on both sides
+        // of the top of the address space.
+        if ((pc & 2) && (!next_word || aligned + 4 < aligned)) return end_block();
+        instruction |= ((pc & 2) ? *next_word & 0xffff : *word >> 16) << 16;
+    }
+    const std::uint64_t classified = callbacks.a32_thumb_batch_instruction(instruction);
+    const auto kind = static_cast<std::uint32_t>(classified & 0xff);
+    // The translator predicates an instruction on the whole ITSTATE byte:
+    // any nonzero value carries a condition, also one no IT instruction
+    // produces (an exception return can load it).
+    const auto itstate = ir.current_location.IT().Value();
+    const bool conditional = start.IT().Value() != 0 || itstate != 0;
+    // A condition without a mask, and the conditions 0b111x, have no
+    // well-formed IT block around them: the step path runs those.
+    if (itstate != 0 && ((itstate & 15) == 0 || (itstate >> 5) == 7)) return end_block();
+    if (kind != 0 && TranslatorRaises(ir.current_location, instruction)) return end_block();
+    if (kind == 2) {
+        if (!entry) {
+            // A block that starts inside an IT block may be skipped as a
+            // whole, and its prefix length then means nothing.
+            if (compiled_multiple_transfer || conditional) return end_block();
+            ir.block.SetThumbAccessPrefix(ir.block.CycleCount());
+            compiled_a32_thumb_tail = true;
+        }
+    } else if (kind == 3) {
+        // Preflighted where the block starts, and never predicated: the
+        // guard runs before the condition is known.
+        if (!entry || conditional) return end_block();
+        const auto transfer = static_cast<std::uint32_t>(classified >> 32);
+        ir.CallHostFunction(&UserCallbacksImpl::GuardTransfer,
+            ir.Imm64(reinterpret_cast<uintptr_t>(this)), ir.Imm64(transfer),
+            ir.ZeroExtendWordToLong(ir.GetRegister(static_cast<Reg>((transfer >> 16) & 15))));
+        compiled_multiple_transfer = true;
+    } else if (kind != 1) {
+        return end_block();
+    }
+    // Translation, the classification and the code watch see the same bytes.
+    prefetched_code = PrefetchedCode{aligned, *word, next_word};
+    return true;
+}
+
 std::optional<std::uint32_t> UserCallbacksImpl::MemoryReadCode(VAddr address) {
     if (prefetched_code) {
         if (prefetched_code->address == address) return prefetched_code->word;
@@ -1159,6 +1311,15 @@ void UserCallbacksImpl::InterpreterFallback(VAddr, size_t) {
 }
 
 void UserCallbacksImpl::CallSVC(std::uint32_t immediate) {
+    if (immediate == check_exclusive_budget) {
+        // CheckHalt runs after the exclusive, before linking the next block.
+        // A refused access still overrides this stop and replays the entry.
+        if (remaining_ticks == 1) {
+            instance->exit_reason = DYNARMIC_EXIT_REASON_STOPPED;
+            instance->jit->HaltExecution(Dynarmic::HaltReason::UserDefined2);
+        }
+        return;
+    }
     instance->exit_reason = immediate == exit_before_instruction
         ? DYNARMIC_EXIT_REASON_REPLAY
         : immediate == exit_recheck_irq ? DYNARMIC_EXIT_REASON_INTERRUPT_RECHECK : DYNARMIC_EXIT_REASON_SVC;
@@ -1178,6 +1339,12 @@ void UserCallbacksImpl::ExceptionRaised(VAddr pc, Exception exception) {
         case Exception::SendEvent:
         case Exception::SendEventLocal:
             instance->exit_reason = DYNARMIC_EXIT_REASON_SEV;
+            instance->jit->HaltExecution();
+            break;
+        case Exception::UnpredictableInstruction:
+            // Dynarmic wrote the next PC before reporting this instruction.
+            instance->jit->Regs()[15] = pc;
+            instance->exit_reason = DYNARMIC_EXIT_REASON_UNPREDICTABLE;
             instance->jit->HaltExecution();
             break;
         case Exception::UndefinedInstruction: {
@@ -1205,7 +1372,8 @@ void UserCallbacksImpl::ExceptionRaised(VAddr pc, Exception exception) {
 
 extern "C" {
 
-DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile) {
+DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb_only, bool rprofile,
+                                 size_t code_cache_bytes) {
     auto inst = std::make_unique<DynarmicInstance>();
     inst->callbacks = *callbacks;
     inst->thumb_only = thumb_only;
@@ -1214,6 +1382,9 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     inst->cp15_impl = std::make_shared<CP15Impl>(inst.get(), rprofile);
 
     UserConfig conf;
+    if (code_cache_bytes != 0) {
+        conf.code_cache_size = code_cache_bytes;
+    }
     conf.callbacks = inst->callbacks_impl.get();
     conf.global_monitor = &inst->monitor;
     conf.arch_version = ArchVersion::v7;
@@ -1297,6 +1468,21 @@ DynarmicInstance* dynarmic_create(const DynarmicCallbacks* callbacks, bool thumb
     return inst.release();
 }
 
+size_t dynarmic_code_cache_bytes(const DynarmicInstance* inst) {
+    return inst->conf.code_cache_size;
+}
+
+uint64_t dynarmic_block_translations(const DynarmicInstance* inst) {
+    return inst->block_translations;
+}
+
+void dynarmic_set_owner_exclusives(DynarmicInstance* inst, bool enabled) {
+    if (inst->owner_exclusives != enabled) {
+        inst->owner_exclusives = enabled;
+        inst->jit->ClearCache();
+    }
+}
+
 void dynarmic_set_check_cycle_budget(DynarmicInstance* inst, bool enabled) {
     if (!inst || !inst->jit || inst->conf.check_cycle_budget == enabled) {
         return;
@@ -1312,7 +1498,7 @@ void dynarmic_set_check_cycle_budget(DynarmicInstance* inst, bool enabled) {
     inst->jit->SetCpsr(cpsr);
     inst->jit->SetFpscr(fpscr);
 #if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
-    inst->jit->SetTranslationContext(inst->translation_context);
+    ApplyTranslationContext(inst);
     inst->jit->ObserveStores(inst->observe_stores);
     inst->jit->SetStoreGuard(inst->store_guard);
 #endif
@@ -1326,7 +1512,14 @@ void dynarmic_destroy(DynarmicInstance* inst) {
 
 void dynarmic_set_translation_context(DynarmicInstance* inst, uint32_t value) {
     inst->translation_context = value;
-    inst->jit->SetTranslationContext(value);
+    ApplyTranslationContext(inst);
+}
+
+void dynarmic_set_single_blocks(DynarmicInstance* inst, bool enabled) {
+    if (inst->single_blocks != enabled) {
+        inst->single_blocks = enabled;
+        ApplyTranslationContext(inst);
+    }
 }
 
 void dynarmic_set_native_loop_acceleration(DynarmicInstance* inst, bool enabled) {
@@ -1375,6 +1568,7 @@ void dynarmic_write_loop_state(DynarmicInstance* inst, const uint32_t* values, u
     auto& registers = inst->jit->Regs();
     std::memcpy(registers.data(), values, 15 * sizeof(uint32_t));
     if (flags_changed) {
+        inst->control_changed = true;
         inst->jit->SetCpsr(cpsr);
     }
 }
@@ -1389,6 +1583,7 @@ void dynarmic_read_snapshot(DynarmicInstance* inst, uint32_t* ext_regs, uint32_t
 
 void dynarmic_write_snapshot(DynarmicInstance* inst, const uint32_t* ext_regs, const uint32_t* cp15, const uint32_t* cache_ids) {
     auto& vectors = inst->jit->ExtRegs();
+    inst->control_changed = true;
     auto& system = *inst->cp15_impl;
     std::memcpy(vectors.data(), ext_regs, vectors.size() * sizeof(uint32_t));
     std::memcpy(system.regs.data(), cp15, system.regs.size() * sizeof(uint32_t));
@@ -1528,6 +1723,7 @@ DynarmicExitReason dynarmic_step(DynarmicInstance* inst, uint64_t* executed) {
     inst->callbacks_impl->ResetTicks(1);
     inst->stop_requested.store(false, std::memory_order_relaxed);
     inst->jit->ClearHalt(Dynarmic::HaltReason::UserDefined1 | Dynarmic::HaltReason::UserDefined2 | Dynarmic::HaltReason::MemoryAbort);
+    inst->control_changed = true;
     inst->jit->Step();
     *executed = inst->callbacks_impl->ExecutedTicks();
     if (inst->stop_requested.load(std::memory_order_relaxed)) {
@@ -1542,6 +1738,12 @@ void dynarmic_halt_after_access(DynarmicInstance* inst) {
 
 void dynarmic_abort_access(DynarmicInstance* inst) {
     inst->jit->HaltExecution(Dynarmic::HaltReason::MemoryAbort);
+}
+
+bool dynarmic_take_control_change(DynarmicInstance* inst) {
+    const bool changed = inst->control_changed;
+    inst->control_changed = false;
+    return changed;
 }
 
 void dynarmic_memory_control(DynarmicInstance* inst, DynarmicMemoryControl* control) {
@@ -1591,6 +1793,16 @@ void dynarmic_invalidate_cache(DynarmicInstance* inst, uint32_t vaddr, size_t le
     }
 }
 
+DynarmicReplayState dynarmic_replay_state(DynarmicInstance* inst) {
+    return {inst->jit->Regs()[15], inst->jit->Cpsr()};
+}
+
+void dynarmic_finish_load(DynarmicInstance* inst, uint32_t reg, uint32_t value, uint32_t next) {
+    auto& regs = inst->jit->Regs();
+    regs[reg] = value;
+    regs[15] = next;
+}
+
 uint32_t dynarmic_get_reg(DynarmicInstance* inst, uint32_t reg) {
     if (!inst || reg > 15) return 0;
     return inst->jit->Regs()[reg];
@@ -1616,6 +1828,7 @@ uint32_t dynarmic_get_cpsr(DynarmicInstance* inst) {
 
 void dynarmic_set_cpsr(DynarmicInstance* inst, uint32_t val) {
     if (inst) {
+        inst->control_changed = true;
         inst->jit->SetCpsr(val);
     }
 }
@@ -1632,6 +1845,7 @@ void dynarmic_set_fpscr(DynarmicInstance* inst, uint32_t val) {
 
 void dynarmic_set_cp15(DynarmicInstance* inst, uint32_t opc1, uint32_t crn, uint32_t crm, uint32_t opc2, uint32_t val) {
     if (inst && inst->cp15_impl) {
+        inst->control_changed = true;
         inst->cp15_impl->Write(opc1, crn, crm, opc2, val);
     }
 }
