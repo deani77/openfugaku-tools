@@ -11,11 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: cdc06a43b8bd6695b7f2f582878c87fcc59b009c
+          ref: 654e399b5bcaf20d808299c758c68b97b7dcde85
           persist-credentials: false
           submodules: recursive
       - name: Verify exact source
-        run: test "$(git rev-parse HEAD)" = "cdc06a43b8bd6695b7f2f582878c87fcc59b009c"
+        run: test "$(git rev-parse HEAD)" = "654e399b5bcaf20d808299c758c68b97b7dcde85"
       - uses: ./.github/actions/setup
         id: setup
       - name: Firmware-free X-M5 report and checkpoint tests
