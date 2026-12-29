@@ -1,0 +1,64 @@
+name: Fork-only XP5 virtual SD export validation
+on:
+  push:
+    branches: [ci/xp5-virtual-sd-export]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fork-virtual-sd-export-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: '1'
+jobs:
+  scoped-rust:
+    if: github.repository == 'deani77/openfugaku-tools'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ebd22726449c867651126166744034e4d8edd5c5
+          persist-credentials: false
+          submodules: recursive
+          lfs: true
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = ebd22726449c867651126166744034e4d8edd5c5
+      - uses: ./.github/actions/setup
+      - name: Rust formatting
+        run: mise run rust-format-check
+      - name: Firmware-free card export unit and synthetic session tests
+        run: mise exec -- cargo test --profile ci -p fujimod-emulator-boot --features xp5-startup --lib card_export --locked -- --nocapture
+      - name: Repeated CLI flag and mode validation
+        run: mise exec -- cargo test --profile ci -p fujimod-emulator-cli --no-default-features --bin fujimod-emulator card_exports_repeat_and_require_a_headless_boot --locked -- --nocapture
+  native-apple-silicon:
+    if: github.repository == 'deani77/openfugaku-tools'
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ebd22726449c867651126166744034e4d8edd5c5
+          persist-credentials: false
+          submodules: recursive
+          lfs: true
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = ebd22726449c867651126166744034e4d8edd5c5
+      - name: Install existing native package dependencies
+        run: |
+          brew install boost jpeg-turbo protobuf
+          echo "MACOSX_DEPLOYMENT_TARGET=15.0" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup
+      - name: Build and exercise exact-source native packages
+        run: python scripts/distribution/native.py --platform macos-arm64 --sha "$(git rev-parse HEAD)" --out build/packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: virtual-sd-export-macos-arm64-ebd227264
+          path: build/packages/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
