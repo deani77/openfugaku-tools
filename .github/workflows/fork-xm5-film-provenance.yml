@@ -1,0 +1,29 @@
+name: X-M5 film simulation characterization (fork only)
+on:
+  push:
+    branches: [ci/xm5-film-simulation-probe]
+permissions:
+  contents: read
+jobs:
+  film-probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: b368a7ea3cd4eb79cbc789bd461fbd1714b96711
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "b368a7ea3cd4eb79cbc789bd461fbd1714b96711"
+      - uses: ./.github/actions/setup
+        id: setup
+      - name: Characterize unrelated RAW fallback
+        run: cargo test --locked -p fujimod-emulator-xp5-imaging --test card_raw_provenance -- --nocapture
+      - name: Existing calibration and first-set selector controls
+        run: |
+          cargo test --locked -p fujimod-emulator-xp5-imaging --lib a_card_raw_develops_at_the_calibrated_level_gain -- --nocapture
+          cargo test --locked -p fujimod-emulator-xp5-imaging --lib card_raw_develop_applies_the_gain_row_calibration_and_first_set_table -- --nocapture
+      - name: Rust formatting
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: cargo fmt --all -- --check
