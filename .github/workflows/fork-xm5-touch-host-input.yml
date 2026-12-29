@@ -1,0 +1,39 @@
+name: X-M5 named touchscreen input validation (fork only)
+on:
+  push:
+    branches: [ci/xm5-touch-host-input]
+permissions:
+  contents: read
+jobs:
+  stock-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ac02cb5e57a33f278d109ceb04b851c95599c790
+          persist-credentials: false
+          submodules: recursive
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "ac02cb5e57a33f278d109ceb04b851c95599c790"
+      - uses: ./.github/actions/setup
+      - name: Verify opt-in and existing catalog touch mapping
+        run: |
+          cargo test --release --locked -p fujimod-emulator-xp5-board --lib xm5_manifest_touchscreen_is_opt_in
+          cargo test --release --locked -p fujimod-emulator-xp5-board --lib xs20_touch_screen_is_a_touch_input_on_its_panel_bus
+      - name: Retrieve public pinned stock firmware (temporary only)
+        run: |
+          url="$(python3 -c 'import json; print(json.load(open("configurations/firmware-downloads.json"))["xm5-130"])')"
+          test "$url" = "https://fichiers.touslesdrivers.com/85917/FWUP0034.DAT"
+          curl --fail --location --proto '=https' --retry 2 --max-time 300 "$url" -o "$RUNNER_TEMP/FWUP0034.DAT"
+          test "$(wc -c < "$RUNNER_TEMP/FWUP0034.DAT")" = 110561488
+          echo "0ee53160737b770ca9927b11885140228df1142d2694ba2e8e32b127f205c03c  $RUNNER_TEMP/FWUP0034.DAT" | sha256sum -c -
+          echo "FUJIMOD_XM5_TEST_UPDATE=$RUNNER_TEMP/FWUP0034.DAT" >> "$GITHUB_ENV"
+          echo "FUJIMOD_XM5_TEST_OUTPUT=$RUNNER_TEMP/xm5-native-touch" >> "$GITHUB_ENV"
+      - name: Boot stock guest and dispatch named touch reports
+        run: cargo test --release --locked -p fujimod-emulator-boot --features xp5-startup --test xm5_touch_guest -- --ignored --nocapture
+
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
