@@ -1,0 +1,24 @@
+name: X-M5 touchscreen scoped tests (fork only)
+on:
+  push:
+    branches: [ci/xm5-register-touch-panel]
+permissions:
+  contents: read
+jobs:
+  scoped-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: cdc06a43b8bd6695b7f2f582878c87fcc59b009c
+          persist-credentials: false
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "cdc06a43b8bd6695b7f2f582878c87fcc59b009c"
+      - uses: ./.github/actions/setup
+      - name: Firmware-free X-M5 report and checkpoint tests
+        run: cargo test --locked -p fujimod-emulator-parts-controls xm5_touch_panel -- --nocapture
+      - name: Firmware-free explicit I2C wiring test
+        run: cargo test --locked -p fujimod-emulator-xp5-board experimental_xm5_panel_is_opt_in_and_has_a_distinct_irq -- --nocapture
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
