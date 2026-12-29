@@ -83,7 +83,10 @@ impl Xm5TouchPanel {
     ) -> Result<[bool; CONTACTS], String> {
         for e in script {
             if e.tick < last || e.contact >= CONTACTS || e.x >= WIDTH || e.y >= HEIGHT {
-                return Err("X-M5 touch needs ordered ticks, contact 0 or 1, and 720x480 coordinates".into());
+                return Err(
+                    "X-M5 touch needs ordered ticks, contact 0 or 1, and 720x480 coordinates"
+                        .into(),
+                );
             }
             if (e.phase == Phase::Down) == planned[e.contact] {
                 return Err("touch phase conflicts with contact state".into());
@@ -182,7 +185,9 @@ impl Registers for Xm5TouchPanel {
             // These writes were observed after the synthetic interrupt.
             // No inferred reset or sleep action is performed.
             (0x00 | 0xff, 0) => Ok(()),
-            _ => Err(format!("unmodeled X-M5 touch write {register:#04x}={value:#04x}")),
+            _ => Err(format!(
+                "unmodeled X-M5 touch write {register:#04x}={value:#04x}"
+            )),
         }
     }
 
@@ -230,7 +235,9 @@ impl Registers for Xm5TouchPanel {
         if self.waiting {
             return None;
         }
-        self.inputs.front().map(|e| e.tick.max(self.next_scan).max(now))
+        self.inputs
+            .front()
+            .map(|e| e.tick.max(self.next_scan).max(now))
     }
 
     fn touch_panel(&self) -> Option<&(dyn TouchPanel + 'static)> {
@@ -287,7 +294,13 @@ mod tests {
     }
 
     fn input(tick: u64, contact: usize, phase: Phase, x: u16, y: u16) -> ContactInput {
-        ContactInput { tick, contact, phase, x, y }
+        ContactInput {
+            tick,
+            contact,
+            phase,
+            x,
+            y,
+        }
     }
 
     fn advance(panel: &mut Xm5TouchPanel, host: &mut RecordingHost, now: u64) {
@@ -308,16 +321,24 @@ mod tests {
     fn stock_proven_down_move_up_packets_and_separate_irqs() {
         let mut panel = panel();
         let mut host = RecordingHost::default();
-        panel.touch(0, &[
-            input(0, 0, Phase::Down, 125, 350),
-            input(1, 0, Phase::Move, 240, 200),
-            input(2, 0, Phase::Up, 240, 200),
-        ]).unwrap();
+        panel
+            .touch(
+                0,
+                &[
+                    input(0, 0, Phase::Down, 125, 350),
+                    input(1, 0, Phase::Move, 240, 200),
+                    input(2, 0, Phase::Up, 240, 200),
+                ],
+            )
+            .unwrap();
         for (n, expected) in [
             [0x02, 0x52, 0x00, 0x81, 0, 0],
             [0x81, 0xdf, 0x01, 0x17, 0, 0],
             [0x41, 0xdf, 0x01, 0x17, 0, 0],
-        ].iter().enumerate() {
+        ]
+        .iter()
+        .enumerate()
+        {
             let now = n as u64 * SCAN_NS;
             assert_eq!(panel.next_deadline(now), Some(now));
             advance(&mut panel, &mut host, now);
@@ -327,7 +348,17 @@ mod tests {
             assert_eq!(&report[6..], &UNUSED);
             advance(&mut panel, &mut host, now);
         }
-        assert_eq!(host.irqs, [(102, true), (102, false), (102, true), (102, false), (102, true), (102, false)]);
+        assert_eq!(
+            host.irqs,
+            [
+                (102, true),
+                (102, false),
+                (102, true),
+                (102, false),
+                (102, true),
+                (102, false)
+            ]
+        );
         assert_eq!(panel.next_deadline(2 * SCAN_NS), None);
     }
 
@@ -355,19 +386,43 @@ mod tests {
     fn second_contact_keeps_id_and_bounds_are_checked() {
         let mut panel = panel();
         let mut host = RecordingHost::default();
-        assert!(panel.admit_touch(0, &[input(0, 2, Phase::Down, 0, 0)]).is_err());
-        assert!(panel.admit_touch(0, &[input(0, 0, Phase::Down, WIDTH, 0)]).is_err());
-        assert!(panel.admit_touch(0, &[input(0, 0, Phase::Up, 0, 0)]).is_err());
-        assert!(panel.admit_touch(1, &[input(0, 0, Phase::Down, 0, 0)]).is_err());
-        panel.touch(0, &[
-            input(0, 0, Phase::Down, 620, 80),
-            input(0, 1, Phase::Down, 100, 200),
-        ]).unwrap();
+        assert!(
+            panel
+                .admit_touch(0, &[input(0, 2, Phase::Down, 0, 0)])
+                .is_err()
+        );
+        assert!(
+            panel
+                .admit_touch(0, &[input(0, 0, Phase::Down, WIDTH, 0)])
+                .is_err()
+        );
+        assert!(
+            panel
+                .admit_touch(0, &[input(0, 0, Phase::Up, 0, 0)])
+                .is_err()
+        );
+        assert!(
+            panel
+                .admit_touch(1, &[input(0, 0, Phase::Down, 0, 0)])
+                .is_err()
+        );
+        panel
+            .touch(
+                0,
+                &[
+                    input(0, 0, Phase::Down, 620, 80),
+                    input(0, 1, Phase::Down, 100, 200),
+                ],
+            )
+            .unwrap();
         advance(&mut panel, &mut host, 0);
         let _ = read(&mut panel);
         advance(&mut panel, &mut host, 0);
         advance(&mut panel, &mut host, SCAN_NS);
-        assert_eq!(read(&mut panel), [0x80, 0x63, 0x01, 0x8f, 0, 0, 0x02, 0x6b, 0x11, 0x17, 0, 0]);
+        assert_eq!(
+            read(&mut panel),
+            [0x80, 0x63, 0x01, 0x8f, 0, 0, 0x02, 0x6b, 0x11, 0x17, 0, 0]
+        );
         assert!(panel.write(0x00, 0).is_ok());
         assert!(panel.write(0xff, 0).is_ok());
         assert!(panel.write(0xa5, 1).is_err());
