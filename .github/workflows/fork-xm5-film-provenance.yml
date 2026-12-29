@@ -11,11 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: b368a7ea3cd4eb79cbc789bd461fbd1714b96711
+          ref: c5e0b0836f9b7efcabd1b56a3e089c3574040003
           persist-credentials: false
           submodules: recursive
       - name: Verify exact source
-        run: test "$(git rev-parse HEAD)" = "b368a7ea3cd4eb79cbc789bd461fbd1714b96711"
+        run: test "$(git rev-parse HEAD)" = "c5e0b0836f9b7efcabd1b56a3e089c3574040003"
       - uses: ./.github/actions/setup
         id: setup
       - name: Characterize unrelated RAW fallback
