@@ -6,9 +6,7 @@
 use fujimod_emulator_devices::{Cx, test_host::recording::RecordingHost};
 use fujimod_emulator_imaging::xtrans;
 use fujimod_emulator_sensor_input::sensor::StillRaw;
-use fujimod_emulator_xp5_imaging::imaging::{
-    colour::CardRawCalibration, still::rifp_run_with_lut,
-};
+use fujimod_emulator_xp5_imaging::imaging::{colour::CardRawCalibration, still::rifp_run_with_lut};
 use std::collections::BTreeMap;
 
 const RAM: u64 = 0x1000_0000;
@@ -112,6 +110,9 @@ fn last_record_fallback_changes_card_raw_colour_selector() {
     println!("card={card:?} fallback={fallback:?} disabled={disabled:?} control={control:?}");
     assert_eq!(card, [150, 150, 44, 21], "selector applied");
     assert_ne!(control, card, "selector-off card path is distinguishable");
-    assert_ne!(fallback, card, "last-record fallback suppresses selected table");
+    assert_ne!(
+        fallback, card,
+        "last-record fallback suppresses selected table"
+    );
     assert_eq!(fallback, disabled, "fallback ignores selector enable");
 }
