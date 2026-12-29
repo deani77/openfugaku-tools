@@ -132,11 +132,9 @@ mod tests {
         ));
         std::fs::create_dir(&directory).unwrap();
         let destination = directory.join("frame.jpg");
-        let request = CardFileExport::parse(&format!(
-            "1:/DCIM/100_FUJI/A.JPG={}",
-            destination.display()
-        ))
-        .unwrap();
+        let request =
+            CardFileExport::parse(&format!("1:/DCIM/100_FUJI/A.JPG={}", destination.display()))
+                .unwrap();
         let read = |name: &str, path: &str| {
             assert_eq!(name, "0xff9b0000");
             assert_eq!(path, "/DCIM/100_FUJI/A.JPG");
@@ -177,32 +175,51 @@ mod tests {
         // Construct two actual XP5 SD hosts with independent, formatted FAT32
         // media and the same path on both cards. No firmware bytes or guest
         // execution are needed to exercise the session reader.
-        let slots = [super::super::loader_card::SLOT, super::super::loader_card::SLOT_2];
+        let slots = [
+            super::super::loader_card::SLOT,
+            super::super::loader_card::SLOT_2,
+        ];
         let path = "/DCIM/100_FUJI/A.JPG";
-        let first = (0..70_000).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        let first = (0..70_000)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
         let second = b"another slot\0\xff".to_vec();
         let assets = BTreeMap::from([
             ("first".into(), first.clone()),
             ("second".into(), second.clone()),
         ]);
-        let media = slots.iter().zip(["first", "second"]).map(|(base, id)| {
-            json!({
-                "base": base, "present": true, "protected": false,
-                "format": {
-                    "sectors": 0x800000, "max_dirty_sectors": 65536,
-                    "partition_start": 8192, "sectors_per_cluster": 64, "label": "TEST"
-                },
-                "files": [[path, id]]
+        let media = slots
+            .iter()
+            .zip(["first", "second"])
+            .map(|(base, id)| {
+                json!({
+                    "base": base, "present": true, "protected": false,
+                    "format": {
+                        "sectors": 0x800000, "max_dirty_sectors": 65536,
+                        "partition_start": 8192, "sectors_per_cluster": 64, "label": "TEST"
+                    },
+                    "files": [[path, id]]
+                })
             })
-        }).collect::<Vec<_>>();
-        let windows = slots.iter().map(|base| json!({
-            "kind": "sdhci", "base": base, "size": 0x1000,
-            "options": {"controller": {"base": base, "protocol": "sdhc",
-                "transfer_ticks": 4, "clock_ticks": 2, "rca": 1, "ram_bytes": 0x10000}}
-        })).collect::<Vec<_>>();
-        let peripherals = slots.iter().map(|base| json!({
-            "core": 0, "address": base, "physical": base, "size": 0x1000
-        })).collect::<Vec<_>>();
+            .collect::<Vec<_>>();
+        let windows = slots
+            .iter()
+            .map(|base| {
+                json!({
+                    "kind": "sdhci", "base": base, "size": 0x1000,
+                    "options": {"controller": {"base": base, "protocol": "sdhc",
+                        "transfer_ticks": 4, "clock_ticks": 2, "rca": 1, "ram_bytes": 0x10000}}
+                })
+            })
+            .collect::<Vec<_>>();
+        let peripherals = slots
+            .iter()
+            .map(|base| {
+                json!({
+                    "core": 0, "address": base, "physical": base, "size": 0x1000
+                })
+            })
+            .collect::<Vec<_>>();
         let (mut session, _) = boot::open(boot::OpenOptions {
             definition: json!({"fixture": "xp5-card-export"}),
             mode: Mode::Strict,
@@ -216,12 +233,14 @@ mod tests {
                 "dma_mappings": [{"address": 0x10000, "physical": 0x10000,
                     "size": 0x10000, "permissions": 3}],
                 "peripherals": peripherals, "decoders": [], "instructions_per_tick": [1, 1]
-            })).unwrap(),
+            }))
+            .unwrap(),
             windows: serde_json::from_value(json!(windows)).unwrap(),
             imaging_view: None,
             dials: Default::default(),
             resources: board::Resources {
-                sd: board::sd::resolve(serde_json::from_value(json!(media)).unwrap(), &assets).unwrap(),
+                sd: board::sd::resolve(serde_json::from_value(json!(media)).unwrap(), &assets)
+                    .unwrap(),
                 counting_dial: None,
                 adc_samples: None,
                 pins: Pins::shared(),
@@ -246,21 +265,25 @@ mod tests {
             scene: None,
             windows_as: None,
             epoch: None,
-        }).unwrap();
+        })
+        .unwrap();
 
         let directory = std::env::temp_dir().join(format!(
             "xp5-card-export-session-{}-{}",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir(&directory).unwrap();
         let before = slots.map(|base| session.card_state(&format!("{base:#x}")).unwrap());
         let board_before = session.board.state();
         for (index, expected) in [first, second].iter().enumerate() {
             let destination = directory.join(format!("slot-{}.jpg", index + 1));
-            let request = CardFileExport::parse(&format!(
-                "{}:{path}={}", index + 1, destination.display()
-            )).unwrap();
+            let request =
+                CardFileExport::parse(&format!("{}:{path}={}", index + 1, destination.display()))
+                    .unwrap();
             request.export(&session).unwrap();
             assert_eq!(std::fs::read(&destination).unwrap(), *expected);
             assert!(request.export(&session).is_err());
@@ -268,8 +291,10 @@ mod tests {
             std::fs::remove_file(destination).unwrap();
         }
         let missing = CardFileExport::parse(&format!(
-            "1:/MISSING.JPG={}", directory.join("missing.jpg").display()
-        )).unwrap();
+            "1:/MISSING.JPG={}",
+            directory.join("missing.jpg").display()
+        ))
+        .unwrap();
         assert!(missing.export(&session).is_err());
         assert!(!missing.destination.exists());
         assert_eq!(
@@ -280,8 +305,10 @@ mod tests {
 
         session.card_contacts("0xff9b4000", false, false).unwrap();
         let ejected = CardFileExport::parse(&format!(
-            "2:{path}={}", directory.join("ejected.jpg").display()
-        )).unwrap();
+            "2:{path}={}",
+            directory.join("ejected.jpg").display()
+        ))
+        .unwrap();
         assert!(ejected.export(&session).is_err());
         assert!(!ejected.destination.exists());
         std::fs::remove_dir(directory).unwrap();
