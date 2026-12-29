@@ -14,4 +14,10 @@ Each new replay restored the immediately preceding checkpoint after replacing on
 
 The new part recognizes normal register-pointer reads at 0x03…0x0e and admits only the observed zero writes to registers 0x00 and 0xff. No device reset, real electrical wiring, actual sleep behavior or initialization commands have been discovered. Synthetic model choices: 10 ms reports, line held pending until all 12 consecutive bytes read, one transition per report, separate falling edge from next rising edge. The I2C target is opt-in through an experimental manifest only; no production X-M5 catalog, schemas, other camera targets or controls changed. Test wiring uses the part's own IRQ (no GPIO fixture required); the earlier 19/15 synthetic route is NOT production hardware evidence.
 
-Pending Rust build and stock emulator validation of this dedicated model, including session/UI wiring and power/reset investigation. The above movement/release validation used the retained-register fixture, not the new implementation.
+The earlier movement/release experiment above used the retained-register fixture, not the dedicated implementation.
+
+## Dedicated model and GUI validation
+
+The [fork-only hosted CI run](https://github.com/deani77/openfugaku-tools/actions/runs/52617108392) compiled the native Rust integration test and passed all 151 shared emulator UI tests. Its test-only commit `1b007c9e0c82dc6d6770f72923075d29acedaafc` is a direct child of feature commit `036ee1f4d577231506a2a1e4aa3afc4dccf1906a`; the CI harness is not part of this contribution.
+
+The actual desktop App sent LCD pointer press (125,350), drag (240,200), and release (240,200) through loopback WebRTC RPC into the native Unicorn stock X-M5 1.30 guest with the opt-in touch manifest. Guest contact flags and coordinates matched the three rows above, with cumulative read counts 1, 2, 3 and zero read errors. Release remained inactive with no additional reads for at least half a guest second. This validates the dedicated model and GUI-to-guest path for these three events in this test configuration, not a physical touchscreen, production catalog activation, controller power/reset behavior, or broader gestures. No physical camera was connected or modified; no firmware is included in this contribution.
