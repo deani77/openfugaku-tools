@@ -67,7 +67,12 @@ pub fn build(base: u64, size: u64, options: &toml::Table) -> Result<Controller<T
     }
     let panels = wiring.targets.iter();
     if panels
-        .filter(|connection| matches!(connection.part, Part::HidTouchPanel(_) | Part::Xm5TouchPanel(_)))
+        .filter(|connection| {
+            matches!(
+                connection.part,
+                Part::HidTouchPanel(_) | Part::Xm5TouchPanel(_)
+            )
+        })
         .count()
         > 1
     {
@@ -120,7 +125,9 @@ mod tests {
         let controller = build(0xff926000, 0x1000, &options(wiring)).unwrap();
         assert!(controller.touch_panel().is_some());
         assert!(build(0xff926000, 0x1000, &options(&wiring.replace("102", "290"))).is_err());
-        let duplicate = format!("{wiring}\n[[targets]]\naddress = 0x24\npart = {{ kind = 'hid-touch-panel', interrupt = 103, width = 960, height = 640, rotated = false }}");
+        let duplicate = format!(
+            "{wiring}\n[[targets]]\naddress = 0x24\npart = {{ kind = 'hid-touch-panel', interrupt = 103, width = 960, height = 640, rotated = false }}"
+        );
         assert!(build(0xff926000, 0x1000, &options(&duplicate)).is_err());
     }
 
