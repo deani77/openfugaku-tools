@@ -13,12 +13,15 @@ jobs:
         with:
           ref: cdc06a43b8bd6695b7f2f582878c87fcc59b009c
           persist-credentials: false
+          submodules: recursive
       - name: Verify exact source
         run: test "$(git rev-parse HEAD)" = "cdc06a43b8bd6695b7f2f582878c87fcc59b009c"
       - uses: ./.github/actions/setup
+        id: setup
       - name: Firmware-free X-M5 report and checkpoint tests
         run: cargo test --locked -p fujimod-emulator-parts-controls xm5_touch_panel -- --nocapture
       - name: Firmware-free explicit I2C wiring test
         run: cargo test --locked -p fujimod-emulator-xp5-board experimental_xm5_panel_is_opt_in_and_has_a_distinct_irq -- --nocapture
       - name: Rust formatting
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: cargo fmt --all -- --check
