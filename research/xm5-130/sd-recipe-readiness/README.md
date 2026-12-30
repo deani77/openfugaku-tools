@@ -64,3 +64,39 @@ on that integration and validation. This staging tool is not a camera reader.
   destructive removal of stock functions or internal firmware changes.
 - First prerequisite: reproducible reversible SD-boot runtime and safe
   rollback. Integrate feature modules separately, with stock-first defaults.
+
+## Host acceptance evidence checker
+
+`check_acceptance.py` validates a **normalized host research report**, not a
+camera file format or guest implementation. It intentionally covers only the
+eight staged LOOK01–LOOK08 fixtures and their ten declared recipe settings.
+The report JSON schema is:
+
+- `schema: 1`, `firmware: "xm5-130"`, `origin: "synthetic"` or `"emulator"`.
+  Emulator-origin reports must also declare the exact 40-hex `emulator_commit`; this is provenance metadata, not authentication.
+- `library` and `library_reopened`: arrays of objects with exact `filename`
+  and display `name`, one for each fixture.
+- `slots_before`: object keyed C1–C4. Each bank has a normalized settings
+  object including name and the ten fixture fields; keep any other captured
+  settings too.
+- `observations`: eight distinct objects, each with `filename`, `selected_name`,
+  normalized `settings`, `unsupported_fields` (explicit list), and `slots_after`
+  (complete bank snapshot after that selection).
+- `slots_after_reopen`: C1–C4 bank snapshot after virtual-card reopen.
+
+Run in this directory:
+
+    python check_acceptance.py --report evidence.json fixtures/LOOK01.JSN fixtures/LOOK02.JSN fixtures/LOOK03.JSN fixtures/LOOK04.JSN fixtures/LOOK05.JSN fixtures/LOOK06.JSN fixtures/LOOK07.JSN fixtures/LOOK08.JSN
+
+Exit 0 means report values match, 1 means incomplete or mismatched evidence,
+2 means malformed evidence. No input file is modified. Missing settings,
+unsupported values, unexpected bank changes, wrong names, duplicate entries,
+and missing selections are never accepted as a pass. Numeric zero and
+fractional tone values are compared without conflating booleans with numbers.
+The checker cannot authenticate an observation. The synthetic tests prove only
+host-side comparison and rejection behavior; they do not prove runtime recipe
+support. A future emulator adapter must supply independently captured normalized
+observations and preserve raw evidence separately. No hardware or firmware
+writes, no runtime changes, and no upstream submission.
+
+Run the host tests with `python -B -m unittest -v`.
