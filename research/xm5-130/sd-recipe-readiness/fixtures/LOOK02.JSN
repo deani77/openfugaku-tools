@@ -1,0 +1,13 @@
+{
+  "name": "Synthetic look 2",
+  "film_simulation": "Velvia",
+  "dynamic_range": "dr_auto",
+  "white_balance": "auto",
+  "white_balance_red": -3,
+  "white_balance_blue": 2,
+  "highlight": -0.5,
+  "shadow": 0,
+  "color": -3,
+  "sharpness": 0,
+  "high_iso_nr": -4
+}
