@@ -1,0 +1,13 @@
+{
+  "name": "Synthetic look 8",
+  "film_simulation": "Pro Neg. Std",
+  "dynamic_range": "dr_auto",
+  "white_balance": "auto",
+  "white_balance_red": 3,
+  "white_balance_blue": -4,
+  "highlight": -0.5,
+  "shadow": 0,
+  "color": 3,
+  "sharpness": 0,
+  "high_iso_nr": -4
+}
