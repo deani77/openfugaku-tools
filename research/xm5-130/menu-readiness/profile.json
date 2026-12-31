@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "body": "xm5",
+  "firmware": "1.30",
+  "menu_mode": "simple",
+  "items": [
+    "custom-settings",
+    "film-simulation",
+    "white-balance",
+    "tone",
+    "af-mode",
+    "face-eye",
+    "mf-assist",
+    "focus-check",
+    "image-size",
+    "image-quality",
+    "raw-recording",
+    "dynamic-range",
+    "focus-lever",
+    "quick-menu",
+    "performance"
+  ]
+}
