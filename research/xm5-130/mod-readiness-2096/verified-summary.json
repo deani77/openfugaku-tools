@@ -1,0 +1,35 @@
+{
+  "head": "11ca36d740c7377c09b8c6985eecb6e6252df91e",
+  "source_blob": "77655b2cde973b91cd2259710579572526619c72",
+  "catalog_stages": {
+    "mod-memory": "not-run",
+    "mod-target": "stale",
+    "mod-build": "not-run",
+    "mod-effect": "not-run",
+    "sd-boot-v1-stock-boots-in-emulator": "not-run"
+  },
+  "boot_rom": null,
+  "advance_order_verified": true,
+  "preflight_and_advance_calls": {
+    "xp5": 1,
+    "cli": 2
+  },
+  "candidate_patch_applies_exactly": true,
+  "blood": {
+    "tests": 3,
+    "abstract_combinations": 64,
+    "lint_findings": 0
+  },
+  "native_rust_tests": "pending Windows",
+  "physical_test": false,
+  "xh2s_stream_blob": "4fa9180465def4f74ed62f4fc4bdc6be8289715c",
+  "xh2s_toml_valid": true,
+  "upstream_test_nonempty_preflight_checks": true,
+  "gpu_mean_percent": 27.918032786885245,
+  "local_reviews": {
+    "qwen": "returned but contradicted preflight/occupancy and reached output limit",
+    "gemma4": "supported candidate; incorrectly described occupancy check and missed existing test",
+    "granite": "returned; false invalid TOML and missed explicit preflight assertions; output limit reached",
+    "verdict": "advisory only; source facts independently verified; Windows native and Codex final pending"
+  }
+}

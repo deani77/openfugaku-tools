@@ -1,0 +1,86 @@
+--- a/crates/emulator-boot/src/mod_loader.rs
++++ b/crates/emulator-boot/src/mod_loader.rs
+@@ -974,6 +974,83 @@
+     }
+ 
+     #[test]
++    fn deferred_placement_refuses_occupied_arena_or_mismatched_hook() {
++        for (occupied, wrong_word, expected) in [
++            (true, false, "occupied"),
++            (false, true, "differs from its original instruction"),
++        ] {
++            let machine = Mock::default();
++            for site in [SITE, SECOND] {
++                machine.set(site, &OLD.to_le_bytes());
++            }
++            let mut m = loaded();
++            m.check_placement(&[], &[]).unwrap();
++            if occupied {
++                // The later reservation is occupied; the first payload arena is free.
++                machine.set(0x74000, &[0x55]);
++            }
++            if wrong_word {
++                machine.set(SECOND, &0u32.to_le_bytes());
++            }
++            m.advance(&machine, 1).unwrap();
++            assert_eq!(m.report(&machine)["placed"], false);
++            machine.set(READY, &1u32.to_le_bytes());
++            assert!(m.advance(&machine, 2).unwrap_err().contains(expected));
++            assert_eq!(m.report(&machine)["placed"], false);
++            assert!(!m.attached());
++            assert_eq!(machine.get(0x20_0000, 40), vec![0; 40]);
++            assert_eq!(machine.get(SITE, 4), OLD.to_le_bytes());
++            assert_eq!(
++                machine.get(SECOND, 4),
++                (if wrong_word { 0u32 } else { OLD }).to_le_bytes()
++            );
++            if occupied {
++                assert_eq!(machine.get(0x74000, 1), [0x55]);
++            }
++        }
++    }
++
++    #[test]
++    fn deferred_attach_failure_rolls_back_words_but_does_not_unplace_payload() {
++        let machine = Mock {
++            fail: Some(SECOND),
++            ..Mock::default()
++        };
++        for site in [SITE, SECOND] {
++            machine.set(site, &OLD.to_le_bytes());
++        }
++        let mut m = loaded();
++        m.check_placement(&[], &[]).unwrap();
++        machine.set(READY, &1u32.to_le_bytes());
++        assert!(m.advance(&machine, 1).unwrap_err().contains("mod word"));
++        assert_eq!(m.report(&machine)["placed"], true);
++        assert!(!m.attached());
++        assert_eq!(machine.get(0x20_0000, 40), payload());
++        for site in [SITE, SECOND] {
++            assert_eq!(machine.get(site, 4), OLD.to_le_bytes());
++        }
++    }
++
++    #[test]
++    fn deferred_placement_does_not_rewrite_payload_after_attach() {
++        let machine = Mock::default();
++        for site in [SITE, SECOND] {
++            machine.set(site, &OLD.to_le_bytes());
++        }
++        let mut m = loaded();
++        m.check_placement(&[], &[]).unwrap();
++        machine.set(READY, &1u32.to_le_bytes());
++        m.advance(&machine, 1).unwrap();
++        assert!(m.attached());
++        // The guest changes data outside its immutable code.
++        machine.set(0x20_0020, &123u64.to_le_bytes());
++        m.advance(&machine, 2).unwrap();
++        assert_eq!(machine.get(0x20_0020, 8), 123u64.to_le_bytes());
++        assert_eq!(m.report(&machine)["reapplied"], 0);
++        assert_eq!(machine.get(SITE, 4), NEW.to_le_bytes());
++    }
++
++    #[test]
+     fn a_late_load_is_counted_apart_from_a_lost_hook() {
+         let mut value = manifest();
+         value["words"][0]["phase"] = json!("main");
