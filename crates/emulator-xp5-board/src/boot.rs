@@ -4209,6 +4209,21 @@ mod gpio_feedback_tests {
     }
 
     #[test]
+    fn xm5_sd_detect_is_active_low_and_only_wired_to_first_host() {
+        let xm5 = resolved("xm5-130");
+        assert_eq!(
+            sd_detect(&xm5).unwrap(),
+            serde_json::json!({"port": 11, "pin": 12, "active_high": false})
+        );
+        let windows = device_windows(&xm5, &super::catalog_dram(&xm5)).unwrap();
+        let second_host = windows
+            .iter()
+            .find(|window| window.kind == "sdhci" && window.base == 0xff9b_4000)
+            .unwrap();
+        assert!(!second_host.options.contains_key("detect_gpio"));
+    }
+
+    #[test]
     fn a_body_card_slot_wires_its_hosts_card_detect_pad() {
         let gfx = resolved("gfx100ii-251");
         assert_eq!(

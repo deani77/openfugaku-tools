@@ -1,0 +1,64 @@
+{
+  "profile_host_checks": 14,
+  "profiles": {
+    "xh2-before": [
+      null,
+      null
+    ],
+    "xh2-after": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ],
+    "xm5": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ],
+    "xs20": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ],
+    "xt50": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ],
+    "xe5": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ],
+    "fork-xm5": [
+      {
+        "port": 11,
+        "pin": 12,
+        "active_high": false
+      },
+      null
+    ]
+  },
+  "malformed_connection_rejections": 4,
+  "additional_cases": [
+    "no slot",
+    "host reassignment",
+    "active-high passthrough"
+  ],
+  "native_rust_test": false
+}

@@ -1,0 +1,299 @@
+{
+  "source_pr_head": "1ad2bf7b978ac4e670f297717d56def215bf85f5",
+  "source_pr_parent": "470a7c449d9447b8e107fa1e38aa5337798d7da5",
+  "fork_base": "396670eb664d8539b246ac10b4bc18f1fe68a1b3",
+  "hosts": {
+    "sd-host-0": {
+      "base": 4288348160,
+      "source_blob": "219466b9f5b73854e1bd85cf8f8a37c981b725c1"
+    },
+    "sd-host-1": {
+      "base": 4288364544,
+      "source_blob": "b0b65ed0e2266a1e8ff54162274ca7bbadce3a8d"
+    }
+  },
+  "bodies": {
+    "xh2-before": {
+      "soc": "xp5",
+      "slots": [],
+      "connections": [],
+      "storage_slots": [
+        {
+          "id": "cfexpress_card",
+          "label": "1",
+          "basis": "X-H2 specifications: a CFexpress Type B slot (1) and an SD card slot (2, UHS-II); the SD socket is wired to the first SD host."
+        },
+        {
+          "id": "sd_card",
+          "label": "2",
+          "basis": "X-H2 specifications: a CFexpress Type B slot (1) and an SD card slot (2, UHS-II); the SD socket is wired to the first SD host."
+        }
+      ],
+      "source_blob": "f2e471905ed4f4c2870907e61a7419a6738cccce"
+    },
+    "xh2-after": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xh2-533"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xh2-533",
+                "address": 20614888,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "cfexpress_card",
+          "label": "1",
+          "basis": "X-H2 specifications: a CFexpress Type B slot (1) and an SD card slot (2, UHS-II); the SD socket is wired to the first SD host."
+        },
+        {
+          "id": "sd_card",
+          "label": "2",
+          "basis": "X-H2 specifications: a CFexpress Type B slot (1) and an SD card slot (2, UHS-II); the SD socket is wired to the first SD host."
+        }
+      ],
+      "source_blob": "46175298b621e1fa720cfb4a912f733e118402f7"
+    },
+    "xm5": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xm5-130"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xm5-130",
+                "address": 21736844,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "sd_card",
+          "basis": "X-M5 specifications: one SD card slot (UHS-I)."
+        }
+      ],
+      "source_blob": "55333016669867fcf788acbcdbe53a3dd6da1aec"
+    },
+    "xs20": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xs20-330"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xs20-330",
+                "address": 20615768,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "sd_card",
+          "basis": "X-S20 specifications: one SD card slot (UHS-II)."
+        }
+      ],
+      "source_blob": "e63e2b72b621a3cb9de1a568eae28d91df38c30c"
+    },
+    "xt50": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xt50-132"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xt50-132",
+                "address": 21604592,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "sd_card",
+          "basis": "X-T50 specifications: one SD card slot (UHS-I)."
+        }
+      ],
+      "source_blob": "f036489c5de9d970632175e4e273e0f8e139f551"
+    },
+    "xe5": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xe5-112"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xe5-112",
+                "address": 21781640,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "sd_card",
+          "basis": "X-E5 specifications: one SD card slot (UHS-I)."
+        }
+      ],
+      "source_blob": "ad1519b7522886caa2e64bcb92945f1b1d8fd5e0"
+    },
+    "fork-xm5": {
+      "soc": "xp5",
+      "slots": [
+        {
+          "controller_id": "sd-host-0",
+          "detect_connection_id": "sd-card-detect"
+        }
+      ],
+      "connections": [
+        {
+          "id": "sd-card-detect",
+          "kind": "sd-card",
+          "signals": [
+            {
+              "kind": "gpio",
+              "port": 11,
+              "pin": 12,
+              "active_level": false
+            }
+          ],
+          "evidence": {
+            "kind": "located",
+            "firmware_ids": [
+              "xm5-130"
+            ],
+            "addresses": [
+              {
+                "firmware_id": "xm5-130",
+                "address": 21736844,
+                "space": "code"
+              }
+            ]
+          }
+        }
+      ],
+      "storage_slots": [
+        {
+          "id": "sd_card",
+          "basis": "X-M5 specifications: one SD card slot (UHS-I)."
+        }
+      ],
+      "source_blob": "55333016669867fcf788acbcdbe53a3dd6da1aec"
+    }
+  }
+}

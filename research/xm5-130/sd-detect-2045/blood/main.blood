@@ -1,0 +1,53 @@
+namespace sddetect
+
+// Model the catalog host-selection and single-GPIO resolution, not hardware I/O.
+// Results: 0 absent, 1 valid GPIO, 2 missing or non-single GPIO connection.
+@derive(Copy)
+pub struct SlotConfig {
+    declared_host: u64
+    slot: bool
+    connection: bool
+    signals: u64
+    gpio: bool
+}
+
+pub fn detect_status(host: u64, config: SlotConfig) -> u8 {
+    if !config.slot || host != config.declared_host { return 0 }
+    if !config.connection || config.signals != 1 || !config.gpio { return 2 }
+    1
+}
+
+pub fn active_high(declared_active_level: bool) -> bool {
+    declared_active_level
+}
+
+pub fn main() -> u8 {
+    if detect_status(0, SlotConfig { declared_host: 0, slot: true, connection: true, signals: 1, gpio: true }) == 1 && detect_status(1, SlotConfig { declared_host: 0, slot: true, connection: true, signals: 1, gpio: true }) == 0 && !active_high(false) { 0 } else { 1 }
+}
+
+test "all host-slot-connection-signal combinations" {
+    let count: u64 = 0
+    for host in 0u64..2u64 {
+        for selected in 0u64..2u64 {
+            for slot in 0u64..2u64 {
+                for exists in 0u64..2u64 {
+                    for signals in 0u64..3u64 {
+                        for gpio in 0u64..2u64 {
+                            let expected: u8 = if slot == 0 || host != selected { 0 } else if exists == 1 && signals == 1 && gpio == 1 { 1 } else { 2 }
+                            assert detect_status(host, SlotConfig { declared_host: selected, slot: slot == 1, connection: exists == 1, signals: signals, gpio: gpio == 1 }) == expected
+                            count += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert count == 96
+}
+
+test "X-M5 active-low only on first host" {
+    assert detect_status(0, SlotConfig { declared_host: 0, slot: true, connection: true, signals: 1, gpio: true }) == 1
+    assert detect_status(1, SlotConfig { declared_host: 0, slot: true, connection: true, signals: 1, gpio: true }) == 0
+    assert active_high(false) == false
+    assert active_high(true) == true
+}
