@@ -1,0 +1,96 @@
+namespace selective
+
+// Independent abstraction of #2046: sorting six bounds never reorders the row slots.
+pub fn sorted_boundary(bounds: [u64], rank: u64) -> u64 {
+    let sorted = bounds.to_vec()
+    sorted.sort()
+    sorted[rank]
+}
+
+pub fn valid_bounds(bounds: [u64]) -> bool {
+    if bounds.len() != 6 { return false }
+    let sorted = bounds.to_vec()
+    sorted.sort()
+    for i in 0u64..6u64 {
+        if sorted[i] >= 23040 { return false }
+        if i > 0 && sorted[i] <= sorted[i - 1] { return false }
+    }
+    true
+}
+
+pub fn fixed_row(rows: [u64], rank: u64) -> u64 {
+    rows[rank]
+}
+
+pub fn old_row(bounds: [u64], rows: [u64], rank: u64) -> u64 {
+    let bound = sorted_boundary(bounds, rank)
+    for i in 0u64..6u64 {
+        if bounds[i] == bound { return rows[i] }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    let bounds: Vec<u64> = [3008, 5312, 9984, 12416, 22208, 18304]
+    let rows: Vec<u64> = [256, 512, 512, 256, 64, 192]
+    if valid_bounds(bounds) && sorted_boundary(bounds, 4) == 18304 && fixed_row(rows, 4) == 64 && old_row(bounds, rows, 4) == 192 { 0 } else { 1 }
+}
+
+
+test "all 720 boundary permutations" {
+    let canonical: Vec<u64> = [3008, 5312, 9984, 12416, 18304, 22208]
+    let rows: Vec<u64> = [100, 200, 300, 400, 500, 600]
+    let count: u64 = 0
+    for a in 0u64..6u64 {
+        for b in 0u64..6u64 {
+            for c in 0u64..6u64 {
+                for d in 0u64..6u64 {
+                    for e in 0u64..6u64 {
+                        for f in 0u64..6u64 {
+                            if a != b && a != c && a != d && a != e && a != f && b != c && b != d && b != e && b != f && c != d && c != e && c != f && d != e && d != f && e != f {
+                                let positions: Vec<u64> = [a, b, c, d, e, f]
+                                let bounds: Vec<u64> = [canonical[a], canonical[b], canonical[c], canonical[d], canonical[e], canonical[f]]
+                                assert valid_bounds(bounds) == true
+                                for rank in 0u64..6u64 {
+                                    assert sorted_boundary(bounds, rank) == canonical[rank]
+                                    assert fixed_row(rows, rank) == rows[rank]
+                                    for index in 0u64..6u64 {
+                                        if positions[index] == rank {
+                                            assert old_row(bounds, rows, rank) == rows[index]
+                                        }
+                                    }
+                                }
+                                count += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert count == 720
+}
+
+test "actual reordered shape and unchanged control" {
+    let b: Vec<u64> = [3008, 5312, 9984, 12416, 22208, 18304]
+    let s: Vec<u64> = [256, 512, 512, 256, 64, 256]
+    let equal: Vec<u64> = [256, 512, 512, 256, 256, 256]
+    assert sorted_boundary(b, 4) == 18304
+    assert sorted_boundary(b, 5) == 22208
+    assert old_row(b, s, 4) == 256
+    assert fixed_row(s, 4) == 64
+    assert old_row(b, s, 5) == 64
+    assert fixed_row(s, 5) == 256
+    assert old_row(b, equal, 4) == fixed_row(equal, 4)
+    assert old_row(b, equal, 5) == fixed_row(equal, 5)
+}
+test "reject duplicates and full turn" {
+    let d: Vec<u64> = [0, 64, 64, 128, 192, 256]
+    let o: Vec<u64> = [0, 64, 128, 192, 256, 23040]
+    let e: Vec<u64> = [0, 64, 128, 192, 256, 23039]
+    let short: Vec<u64> = [0, 64, 128, 192, 256]
+    assert valid_bounds(d) == false
+    assert valid_bounds(o) == false
+    assert valid_bounds(e) == true
+    assert valid_bounds(short) == false
+}

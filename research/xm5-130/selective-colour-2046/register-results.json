@@ -1,0 +1,24 @@
+{
+  "reference_fixture_vectors": 20,
+  "grid_samples": 81920,
+  "baseline_unchanged": 81920,
+  "distinct_row_changes": 26571,
+  "invalid_register_cases": 7,
+  "fixed_scale": [
+    256,
+    512,
+    512,
+    256,
+    64,
+    256
+  ],
+  "old_scale": [
+    256,
+    512,
+    512,
+    256,
+    256,
+    64
+  ],
+  "physical_camera_test": false
+}
