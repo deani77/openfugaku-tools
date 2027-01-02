@@ -1,0 +1,66 @@
+diff --git a/crates/emulator-xp5-imaging/src/imaging_still.rs b/crates/emulator-xp5-imaging/src/imaging_still.rs
+index 238e5dc..4c3620c 100644
+--- a/crates/emulator-xp5-imaging/src/imaging_still.rs
++++ b/crates/emulator-xp5-imaging/src/imaging_still.rs
+@@ -4661,4 +4661,61 @@ mod tests {
+         };
+         assert_eq!(run_still(&traced), run_still(&words));
+     }
++
++    /// Exercise the complete output frame, rather than just the first line.
++    /// Incomplete gains (including reserved bits alone) must be inert, and
++    /// reserved bits or a common multiplier must not change valid gain ratios.
++    #[test]
++    fn card_raw_forward_wb_full_frame_boundary_cases() {
++        let (width, lines, pitch) = (24usize, 12usize, 64usize);
++        let mut template = vec![0u8; 0x10000];
++        for y in 0..lines {
++            for x in 0..width {
++                let value = 512 + ((x * 117 + y * 251) % 3500) as u16;
++                let i = y * pitch + 2 * x;
++                template[i..i + 2].copy_from_slice(&value.to_le_bytes());
++            }
++        }
++        let mut words = std::collections::BTreeMap::from([
++            (0x08, 0x1122_0000u32),
++            (0x0c, RAM as u32),
++            (0x1c, pitch as u32),
++            (0x20, (lines as u32) << 16 | width as u32),
++            (0x40, (RAM + 0x1000) as u32),
++            (0x50, 2 * width as u32),
++            (0x4004, 0x000c_0e06),
++        ]);
++        set_gain_row_words(&mut words, &FILM1_GAIN_ROW);
++        let frame_bytes = 2 * width * lines;
++        for calibration in [NEUTRAL, TEST_CALIBRATION] {
++            let full_frame = |rg, b| {
++                let mut w = words.clone();
++                w.insert(0x30d8, rg);
++                w.insert(0x30dc, b);
++                card_raw_line(&template, &w, None, calibration, frame_bytes)
++            };
++            let fallback = card_raw_line(&template, &words, None, calibration, frame_bytes);
++            assert!(
++                fallback
++                    .chunks_exact(2 * width)
++                    .all(|row| row.iter().any(|&v| v != 0))
++            );
++            for (rg, b) in [
++                (0x02ac_0000, 0x0229),
++                (0x0000_012e, 0x0229),
++                (0x02ac_012e, 0),
++                (0x8000_8000, 0xffff_8000),
++                (0x82ac_8000, 0x8229),
++                (0x8000_812e, 0x8229),
++                (0x82ac_812e, 0xffff_8000),
++            ] {
++                assert_eq!(full_frame(rg, b), fallback, "partial WB {rg:#x}/{b:#x}");
++            }
++            let valid = full_frame(0x02ac_012e, 0x0229);
++            assert_ne!(valid, fallback);
++            assert_eq!(full_frame(0x82ac_812e, 0xffff_8229), valid);
++            assert_eq!(full_frame(0x0558_025c, 0x0452), valid);
++            assert_eq!(full_frame(0x0287_012e, 0x01cc), fallback);
++        }
++    }
+ }
