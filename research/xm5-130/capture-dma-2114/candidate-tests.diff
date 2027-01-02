@@ -1,0 +1,178 @@
+diff --git a/crates/emulator-xp5-board/src/board/general_dma/tests.rs b/crates/emulator-xp5-board/src/board/general_dma/tests.rs
+index 2fa3a92f..c677bfa8 100644
+--- a/crates/emulator-xp5-board/src/board/general_dma/tests.rs
++++ b/crates/emulator-xp5-board/src/board/general_dma/tests.rs
+@@ -951,3 +951,173 @@ fn dma_still_requires_companion_and_both_views() {
+         .is_err()
+     );
+ }
++
++fn xm5_capture0_dma_sink(request: u32, channel: u64) {
++    const BANK: u64 = 0xff930000;
++    const CAPTURE: u64 = 0xff928000;
++    const SOURCE: usize = 0x1000;
++    let resolved = ResolvedConfiguration::bundled("xm5-130").unwrap();
++    let mut windows =
++        crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
++    windows.retain(|w| {
++        matches!(
++            w.kind.as_str(),
++            "general-dma" | "dma-address-high" | "dma-request-routing" | "input-capture"
++        )
++    });
++    let capture = windows.iter().find(|w| w.base == CAPTURE).unwrap();
++    assert!(!capture.options.contains_key("panel"));
++    assert!(!capture.options.contains_key("sequencer"));
++    let wires = capture.options["dma_transmit"].as_array().unwrap();
++    assert!(
++        wires.iter().any(|w| {
++            w["request"].as_integer() == Some(i64::from(request))
++                && w["channel"].as_integer() == Some(channel as i64)
++        }),
++        "X-M5 capture mapping missing request {request}"
++    );
++    let mut graph = DeviceGraph::new();
++    register_all(
++        &mut graph,
++        &windows,
++        Some(4),
++        Pins::shared(),
++        Default::default(),
++        None,
++    )
++    .unwrap();
++    let mut bus = Bus::from_graph_one_bus(Mode::Strict, graph).unwrap();
++    let mut ram = vec![0; SOURCE];
++    for word in [0x78c1_8000u32, 0x78c1_ffff, 0x78d1_0000, 0x0007_0000] {
++        ram.extend(word.to_le_bytes());
++    }
++    let count = (ram.len() - SOURCE - 1) as u64;
++    let mut host = RecordingHost {
++        ram,
++        ..Default::default()
++    };
++    for (address, value) in [
++        (0xff90e500, 0x0001_0000 | u64::from(request)),
++        (BANK, 0x1000_0000),
++        (BANK + 0x10, count),
++        (BANK + 0x14, SOURCE as u64),
++        (BANK + 0x18, CAPTURE + channel * 0x20 + 4),
++        (BANK + 0x1c, 0x0002_0000),
++        (BANK + 0x20, 0x0002_0004),
++        (BANK + 0x28, 0x1020_9011),
++    ] {
++        bus.access(&mut host, 4, 0, address, 4, Some(value))
++            .unwrap();
++    }
++    let mut deadlines = BTreeMap::new();
++    let mut events = 0;
++    loop {
++        for (id, at) in bus.changed_deadlines(host.now) {
++            if let Some(at) = at {
++                deadlines.insert(id, at);
++            } else {
++                deadlines.remove(&id);
++            }
++        }
++        let Some((id, at)) = deadlines
++            .iter()
++            .map(|(&id, &at)| (id, at))
++            .min_by_key(|&(_, at)| at)
++        else {
++            break;
++        };
++        assert!(at >= host.now);
++        events += 1;
++        assert!(events <= 32, "sink DMA did not settle");
++        deadlines.remove(&id);
++        host.now = at;
++        bus.event(&mut host, id, None).unwrap();
++    }
++    assert_eq!(host.core_irqs, [(4, 83, true)], "DMA completion only");
++    assert_eq!(host.irqs, [(237, true)], "DMA completion only");
++    for offset in [0xc, 0x10] {
++        assert_eq!(
++            bus.access(&mut host, 4, 0, CAPTURE + channel * 0x20 + offset, 4, None)
++                .unwrap(),
++            0,
++            "no fabricated capture"
++        );
++    }
++}
++
++#[test]
++fn xm5_capture0_request31_routes_to_sink_without_panel() {
++    xm5_capture0_dma_sink(31, 1);
++}
++
++#[test]
++fn xm5_capture0_request32_retains_sink_without_panel() {
++    xm5_capture0_dma_sink(32, 2);
++}
++
++#[test]
++fn xm5_capture0_request31_legacy_unwired_control_refuses() {
++    const BANK: u64 = 0xff930000;
++    const CAPTURE: u64 = 0xff928000;
++    let resolved = ResolvedConfiguration::bundled("xm5-130").unwrap();
++    let mut windows =
++        crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
++    windows.retain(|w| {
++        matches!(
++            w.kind.as_str(),
++            "general-dma" | "dma-address-high" | "dma-request-routing" | "input-capture"
++        )
++    });
++    // The old shared declaration had request 32 but no request 31.
++    // Restoring only that old option in this disposable graph gives the control.
++    let capture = windows.iter_mut().find(|w| w.base == CAPTURE).unwrap();
++    let wires = capture
++        .options
++        .get_mut("dma_transmit")
++        .unwrap()
++        .as_array_mut()
++        .unwrap();
++    wires.retain(|wire| wire["request"].as_integer() != Some(31));
++    assert_eq!(wires.len(), 1);
++    assert_eq!(wires[0]["request"].as_integer(), Some(32));
++    let mut graph = DeviceGraph::new();
++    register_all(
++        &mut graph,
++        &windows,
++        Some(4),
++        Pins::shared(),
++        Default::default(),
++        None,
++    )
++    .unwrap();
++    let mut f = Fixture {
++        graph,
++        host: RecordingHost {
++            ram: vec![0; 0x2000],
++            ..Default::default()
++        },
++    };
++    for (address, value) in [
++        (0xff90e500, 0x0001_001f),
++        (BANK, 0x1000_0000),
++        (BANK + 0x10, 3),
++        (BANK + 0x14, 0x1000),
++        (BANK + 0x18, CAPTURE + 0x24),
++        (BANK + 0x1c, 0x0002_0000),
++        (BANK + 0x20, 0x0002_0004),
++    ] {
++        f.write(address, value);
++    }
++    let id = f.graph.at(BANK).unwrap();
++    let mut cx = Cx::new(&mut f.host, 4, 0, id);
++    f.graph.nodes[id]
++        .device
++        .write(&mut cx, BANK + 0x28, 4, 0x1020_9011);
++    assert!(
++        cx.refusal()
++            .is_some_and(|r| r.contains("no connected peripheral; request=31")),
++        "{:?}",
++        cx.refusal()
++    );
++    assert!(f.host.core_irqs.is_empty() && f.host.irqs.is_empty());
++}

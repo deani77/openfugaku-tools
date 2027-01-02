@@ -1,0 +1,5 @@
+test board::general_dma::tests::xm5_capture0_request32_retains_sink_without_panel ... ok
+test board::general_dma::tests::xm5_capture0_request31_routes_to_sink_without_panel ... ok
+test board::general_dma::tests::xm5_capture0_request31_legacy_unwired_control_refuses ... ok
+test board::general_dma::tests::gfx_panel_dma_completes_without_other_bus_traffic ... ok
+test result: ok. 161 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.89s
