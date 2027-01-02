@@ -1,0 +1,33 @@
+diff --git a/scripts/ci/check-film-pages.test.ts b/scripts/ci/check-film-pages.test.ts
+index 2e7566a8..86d0c7d3 100644
+--- a/scripts/ci/check-film-pages.test.ts
++++ b/scripts/ci/check-film-pages.test.ts
+@@ -85,3 +85,15 @@ await test('a stale selected_item cannot certify the counter of another film', (
+   assert.equal(result.status, 2);
+   assert.match(result.stderr, /Line 2: Picker selection disagrees with cursor/);
+ });
++
++await test('only row focus can certify a film picker counter when focus is supplied', () => {
++  const sample = snapshot(2, '2/3');
++  const rowFocus = { ...sample, menu: { ...sample.menu, focus: 'rows' } };
++  assert.equal(check([sample, rowFocus]).status, 0);
++  for (const focus of ['fields', 'tabs', 'unknown', null]) {
++    const invalid = { ...sample, menu: { ...sample.menu, focus } };
++    const result = check([invalid]);
++    assert.equal(result.status, 2, `focus ${String(focus)}: ${result.stdout}`);
++    assert.match(result.stderr, /Line 1: Expected a cursor on a film row/);
++  }
++});
+diff --git a/scripts/ci/check-film-pages.ts b/scripts/ci/check-film-pages.ts
+index c988bf64..69e9d859 100644
+--- a/scripts/ci/check-film-pages.ts
++++ b/scripts/ci/check-film-pages.ts
+@@ -36,7 +36,7 @@ function expected(menu: unknown, skip: Set<number>, groups: Map<number, number>)
+     !Number.isInteger(cursor) ||
+     cursor < 0 ||
+     cursor >= rows.length ||
+-    menu.focus === 'tabs' ||
++    (menu.focus !== undefined && menu.focus !== 'rows') ||
+     menu.selected_item === null
+   )
+     throw Error('Expected a cursor on a film row');
