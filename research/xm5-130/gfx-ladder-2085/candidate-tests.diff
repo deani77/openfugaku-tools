@@ -1,0 +1,96 @@
+diff --git a/crates/emulator-xp5-board/src/panel.rs b/crates/emulator-xp5-board/src/panel.rs
+index 4d8e7fa3..95b0d0d5 100644
+--- a/crates/emulator-xp5-board/src/panel.rs
++++ b/crates/emulator-xp5-board/src/panel.rs
+@@ -1044,6 +1044,91 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn gfx100ii_focus_and_drive_contacts_preserve_latched_positions() {
++        let resolved = ResolvedConfiguration::bundled("gfx100ii-251").unwrap();
++        let options = crate::ladder_controls::ladders(&resolved).unwrap().unwrap();
++        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
++        assert_eq!(
++            names.keys[&Key::parse("DRIVE_BUTTON").unwrap()].0,
++            "drive_button"
++        );
++        assert_eq!(
++            names.keys[&Key::parse("DELETE").unwrap()].0,
++            "delete_button"
++        );
++        let panel = compile(
++            &options,
++            &names,
++            &Nodes {
++                adc: "adc".into(),
++                gpio: "gpio".into(),
++                power: ("spi".into(), 0),
++                rear_dial: Some("rear-dial".into()),
++                front_dial: Some("front-dial".into()),
++                fn_dial: None,
++            },
++            &Idle {
++                adc: &[4095; 15],
++                register: &|_| Ok(0),
++                gpio: &|_| Ok(true),
++            },
++            1_000_000_000,
++        )
++        .unwrap();
++        let switches = SwitchPanel::new(panel.wiring).unwrap();
++        for (position, idle, pressed) in [("S", 3408, 1990), ("C", 4095, 2286), ("M", 2768, 1400)] {
++            let selected = switches
++                .transition("focus_mode_selector", position)
++                .unwrap();
++            assert!(selected.signals().unwrap().contains(&analog(12, idle)));
++            let held = selected.transition("fn4_button", "pressed").unwrap();
++            assert!(held.signals().unwrap().contains(&analog(12, pressed)));
++            assert_eq!(held.positions()["focus_mode_selector"], position);
++            let restored = held.transition("fn4_button", "released").unwrap();
++            assert!(restored.signals().unwrap().contains(&analog(12, idle)));
++        }
++        for (position, idle, drive, delete, both) in [
++            ("STILL", 4095, 2842, 2213, 1790),
++            ("MOVIE", 3408, 2471, 1990, 900),
++        ] {
++            let selected = switches
++                .transition("still_movie_mode_switch", position)
++                .unwrap();
++            assert!(selected.signals().unwrap().contains(&analog(5, idle)));
++            let d = selected.transition("drive_button", "pressed").unwrap();
++            assert!(d.signals().unwrap().contains(&analog(5, drive)));
++            let both_held = d.transition("delete_button", "pressed").unwrap();
++            assert!(both_held.signals().unwrap().contains(&analog(5, both)));
++            let only_delete = both_held.transition("drive_button", "released").unwrap();
++            assert!(only_delete.signals().unwrap().contains(&analog(5, delete)));
++            let restored = only_delete.transition("delete_button", "released").unwrap();
++            assert!(restored.signals().unwrap().contains(&analog(5, idle)));
++            assert_eq!(restored.positions()["still_movie_mode_switch"], position);
++        }
++    }
++
++    #[test]
++    fn xm5_legacy_drive_alias_stays_on_combined_button() {
++        let resolved = ResolvedConfiguration::bundled("xm5-130").unwrap();
++        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
++        for alias in ["DRIVE", "DELETE", "drive", "delete"] {
++            assert_eq!(
++                names.keys[&Key::parse(alias).unwrap()].0,
++                "drive_delete_button"
++            );
++        }
++        for (alias, key) in [
++            ("DRIVE_BUTTON", Key::Drive),
++            ("FN4", Key::Fn4),
++            ("FN5", Key::Fn5),
++            ("FN6", Key::Fn6),
++        ] {
++            assert_eq!(Key::parse(alias).unwrap(), key);
++            assert!(!names.keys.contains_key(&key));
++        }
++    }
++
+     #[test]
+     fn xh2s_iso_and_shutter_drive_the_active_low_contacts() {
+         let switches = SwitchPanel::new(xh2s(3774).wiring).unwrap();
