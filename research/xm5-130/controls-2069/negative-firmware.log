@@ -1,0 +1,22 @@
+node:internal/modules/run_main:111
+    triggerUncaughtException(
+    ^
+
+AssertionError [ERR_ASSERTION]: X-H2S firmware_update
++ actual - expected
+
++ []
+- [
+-   'disp_back_bluetooth_button'
+- ]
+
+    at file://[trial-workspace]/check.mjs:18:11 {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: [],
+  expected: [ 'disp_back_bluetooth_button' ],
+  operator: 'deepStrictEqual',
+  diff: 'simple'
+}
+
+Node.js v26.13.1

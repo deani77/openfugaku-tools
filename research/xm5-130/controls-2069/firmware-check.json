@@ -1,0 +1,74 @@
+{
+  "controls": 0,
+  "sd": 0,
+  "firmware": 34,
+  "highlight": 34,
+  "results": [
+    {
+      "model": "X-H2",
+      "hold": [
+        {
+          "id": "disp_back_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    },
+    {
+      "model": "X-H2S",
+      "hold": [
+        {
+          "id": "disp_back_bluetooth_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    },
+    {
+      "model": "X-S20",
+      "hold": [
+        {
+          "id": "disp_back_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    },
+    {
+      "model": "X-T5",
+      "hold": [
+        {
+          "id": "disp_back_bluetooth_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    },
+    {
+      "model": "X-T50",
+      "hold": [
+        {
+          "id": "disp_back_bluetooth_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    },
+    {
+      "model": "X-M5",
+      "hold": [
+        {
+          "id": "disp_back_bluetooth_button"
+        }
+      ],
+      "view": [
+        "rear"
+      ]
+    }
+  ]
+}

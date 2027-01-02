@@ -1,0 +1,27 @@
+diff --git a/apps/web/tests/camera-views.test.ts b/apps/web/tests/camera-views.test.ts
+index 11824e6a..25c69b02 100644
+--- a/apps/web/tests/camera-views.test.ts
++++ b/apps/web/tests/camera-views.test.ts
+@@ -131,3 +131,22 @@ test('shutter speeds read inward from the rim and retain model-specific markings
+   expect(legends.get('X-T5')).toContain('8000');
+   expect(legends.get('X-E4')).toContain('P');
+ });
++
++test('each documented firmware-update chord highlights the catalog control exactly once', () => {
++  for (const controls of bodies) {
++    const hold = controls.boot?.firmware_update?.hold;
++    if (!hold) continue;
++    const model = models.find((m) => bodyId(m) === controls.body_id);
++    expect(model, controls.body_id).toBeDefined();
++    const chord = chordViews(drawings(model!), hold);
++    expect(chord.flatMap((item) => item.ids).sort(), model).toEqual(hold.map((h) => h.id).sort());
++    for (const { drawing, ids } of chord) {
++      const svg = markup(drawing, ids, 'firmware-update-test');
++      for (const id of ids) {
++        expect(svg.split('data-part="' + id + '" data-active').length - 1, model + ' ' + id).toBe(
++          1,
++        );
++      }
++    }
++  }
++});
