@@ -1,0 +1,49 @@
+diff --git a/apps/emulator-gui/src/panel.test.tsx b/apps/emulator-gui/src/panel.test.tsx
+index e37d3f33..6c84936c 100644
+--- a/apps/emulator-gui/src/panel.test.tsx
++++ b/apps/emulator-gui/src/panel.test.tsx
+@@ -12,6 +12,8 @@ import xs20Panel from '@fujimod/emulator-ui/panels/xs20.json';
+ import xt30iiControls from '../../../catalog/bodies/xt30ii/controls.json';
+ import xt30iiPanel from '@fujimod/emulator-ui/panels/xt30ii.json';
+ import x70Panel from '@fujimod/emulator-ui/panels/x70.json';
++import xt50Controls from '../../../catalog/bodies/xt50/controls.json';
++import xt50Panel from '@fujimod/emulator-ui/panels/xt50.json';
+ import { nativePanel } from './panel';
+ 
+ const inputs = (catalog as Record<string, ControlInput[]>)['x70-110'];
+@@ -55,3 +57,8 @@ test('the X-T30 II panel keeps controls the session has yet to wire', () => {
+   const panel = nativePanel('xt30ii', [], xt30iiControls as PhysicalControls);
+   expect(panel.layout).toEqual(xt30iiPanel.layout);
+ });
++
++test('the X-T50 panel keeps controls the session has yet to wire', () => {
++  const panel = nativePanel('xt50', [], xt50Controls as PhysicalControls);
++  expect(panel.layout).toEqual(xt50Panel.layout);
++});
+diff --git a/apps/emulator-gui/src/panel.ts b/apps/emulator-gui/src/panel.ts
+index 5a5a769c..ac806e3c 100644
+--- a/apps/emulator-gui/src/panel.ts
++++ b/apps/emulator-gui/src/panel.ts
+@@ -50,13 +50,20 @@ export function otherScreens(body: string): OtherScreen[] {
+ }
+ 
+ /** Bodies whose hand-arranged panel also places controls the session does not wire. */
+-const SHOWS_UNWIRED: ReadonlySet<string> = new Set(['x100vi', 'xh2', 'xs20', 'xt3', 'xt30ii']);
++const SHOWS_UNWIRED: ReadonlySet<string> = new Set([
++  'x100vi',
++  'xh2',
++  'xs20',
++  'xt3',
++  'xt30ii',
++  'xt50',
++]);
+ 
+ /**
+  * Build the panel from the native session's own input catalog: the body's
+  * hand-arranged panel (packages/emulator-ui/src/panels/<body>.json, shared
+  * with the web app) when its inputs are in the session. The X100VI, X-H2,
+- * X-S20, X-T3 and X-T30 II layouts also show controls that are still unwired,
++ * X-S20, X-T3, X-T30 II and X-T50 layouts also show controls that are still unwired,
+  * using the renderer’s disabled state.
+  */
+ export function nativePanel(
