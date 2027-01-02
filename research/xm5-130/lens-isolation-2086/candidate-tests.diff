@@ -1,0 +1,57 @@
+diff --git a/crates/emulator-xp5-board/src/boot.rs b/crates/emulator-xp5-board/src/boot.rs
+index 42699369..fb374dbe 100644
+--- a/crates/emulator-xp5-board/src/boot.rs
++++ b/crates/emulator-xp5-board/src/boot.rs
+@@ -4640,6 +4640,52 @@ mod tests {
+         assert_eq!(wire["operation_us"].as_integer(), Some(1000));
+     }
+ 
++    #[test]
++    fn gfx_placeholder_does_not_replace_xm5_lens_model_or_ring() {
++        use super::{catalog_dram, device_windows};
++        use fujimod_catalog_resolution::ResolvedConfiguration;
++
++        for (firmware, part, focal, smallest_f, stabilizer) in [
++            (
++                "gfx100ii-251",
++                "gf63mmf2.8-r-wr-lens",
++                [63.0, 63.0],
++                32.0,
++                false,
++            ),
++            ("xm5-130", "xf18-55-lens", [18.0, 55.0], 22.0, true),
++        ] {
++            let resolved = ResolvedConfiguration::bundled(firmware).unwrap();
++            let windows = device_windows(&resolved, &catalog_dram(&resolved)).unwrap();
++            let spi = windows
++                .iter()
++                .find(|window| window.base == 0xff91_0000)
++                .unwrap();
++            let wire = &spi.options["wire"];
++            assert_eq!(wire["kind"].as_str(), Some("x-mount-lens"));
++            let description = &wire["description"];
++            assert_eq!(description["id"].as_str(), Some(part));
++            assert_eq!(description["source"].as_str(), Some("invented"));
++            let optics = &description["optics"];
++            let actual: Vec<_> = optics["focal_mm"]
++                .as_array()
++                .unwrap()
++                .iter()
++                .map(|v| v.as_float().unwrap())
++                .collect();
++            assert_eq!(actual, focal);
++            assert_eq!(optics["smallest_f"].as_float(), Some(smallest_f));
++            assert_eq!(optics["stabilizer"].as_bool(), Some(stabilizer));
++        }
++        let resolved = ResolvedConfiguration::bundled("xm5-130").unwrap();
++        let names = crate::ladder_controls::panel_names(&resolved).unwrap();
++        let ring = names.lens_aperture_ring.unwrap();
++        assert_eq!(ring.id, "aperture_ring");
++        assert_eq!(ring.positions.len(), 29);
++        assert_eq!(ring.positions.first(), Some(&("A".into(), 0)));
++        assert_eq!(ring.positions.last(), Some(&("22".into(), 220)));
++    }
++
+     #[test]
+     fn companion_backend_uses_available_dynarmic_and_preserves_overrides() {
+         use super::{RunCpuBackend, companion_backend};
