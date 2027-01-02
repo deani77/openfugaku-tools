@@ -1,0 +1,22 @@
+--- a/apps/web/src/docs/ManualFeature.tsx
++++ b/apps/web/src/docs/ManualFeature.tsx
+@@ -322,9 +322,18 @@
+ function OtherCameras(props: { sections: readonly ManualSection[]; path: string }) {
+   const [opened, setOpened] = createSignal(false);
+   const [linked, setLinked] = createSignal('');
++  const syncLinked = () => {
++    try {
++      setLinked(decodeURIComponent(location.hash.slice(1)));
++    } catch {
++      setLinked('');
++    }
++  };
+   onSettled(() => {
+-    setLinked(decodeURIComponent(location.hash.slice(1)));
++    syncLinked();
++    window.addEventListener('hashchange', syncLinked);
+   });
++  onCleanup(() => window.removeEventListener('hashchange', syncLinked));
+   const target = () => props.sections.find((section) => section.anchor === linked())?.anchor;
+   const open = () => opened() || !!target();
+   createEffect(target, (anchor) => {
