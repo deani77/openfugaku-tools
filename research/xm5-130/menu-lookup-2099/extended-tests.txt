@@ -1,0 +1,12 @@
+✔ a phrase across a line break finds both keys and preserves the camera text (261.464253ms)
+✔ source keys scope the search and distinguish untranslated labels (239.228655ms)
+✔ bad inputs fail before printing any matches (240.719997ms)
+✔ normalized queries and filtered missing reports preserve exact message text (241.719541ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1089.338664

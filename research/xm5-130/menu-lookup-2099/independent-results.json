@@ -1,0 +1,10 @@
+{
+  "public_catalog_commit": "adb5a7ef764d27bf8642edec9625536315c9e0e0",
+  "catalog_sha256": "f78799a5aedfe0b95f36f4c3d177eec28c38fedfc8e707077d245c82b7649435",
+  "keys": 544,
+  "real_catalog_queries": 557,
+  "multiline_queries": 10,
+  "synthetic_source_checks": 6,
+  "matching_rows_checked": 611,
+  "result": "pass"
+}

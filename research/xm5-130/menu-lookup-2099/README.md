@@ -1,0 +1,10 @@
+# PR #2099 independent menu lookup validation (2027-01-02)
+
+Tested public PR https://github.com/openfugaku/openfugaku-tools/pull/2099 exact head e37b240fd1c3cbf75c6f6932e1aca84452c975dd on Pop!_OS, Node 26.13.1.
+Public locale: openfugaku/openfugaku-mods commit adb5a7ef764d27bf8642edec9625536315c9e0e0, decomp/mods/locales/messages/zh-Hans.json. SHA-256 and counts in independent-results.json. No catalog is included. To reproduce, obtain this exact public locale as public-zh-Hans.json beside independent-check.py and put the exact PR checkout in native/. Run python3 independent-check.py. This is a host-only CLI check, not proof of camera translation accuracy or complete X-M5 emulator parity.
+
+- Independent expected rows (Python NFKC, lowercase and whitespace removal) compared with actual Node CLI JSON Lines: 557 queries (every 544 key, all ten multiline values, three extra queries), 611 matching rows; six additional source-filter/missing checks with a synthetic source. All passed.
+- Baseline three focused menu lookup tests pass. Added one passing test in candidate.diff for full-width Latin and U+3000 ideographic space, --missing with normalized query, and translated match excluded from missing result with status 1 and empty output. Four focused tests pass. No production change or reproducible defect.
+- Assets TypeScript check, source policy, targeted lint, formatting and git diff --check passed. Unrelated default-scene asset test could not run successfully because the checkout has only a Git LFS pointer instead of its compressed RAF, not a lookup regression. No claim of full assets suite success.
+- Local Qwen/Granite advisory pass; Gemma4 objected to filtering an existing translation but overlooked the preceding missing-translation guard. Codex confirms the exact CLI result and correctly scoped test: translated entries are skipped before search under --missing. Qwen's space description was imprecise (U+3000, not NBSP).
+- Upstream already implements the behavior; keep extra coverage on fork rather than post redundant review. No stock firmware or camera tests.

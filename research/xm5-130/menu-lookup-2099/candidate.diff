@@ -1,0 +1,30 @@
+diff --git a/scripts/assets/menu-messages.test.ts b/scripts/assets/menu-messages.test.ts
+index 787d235a..1df9389c 100644
+--- a/scripts/assets/menu-messages.test.ts
++++ b/scripts/assets/menu-messages.test.ts
+@@ -73,3 +73,25 @@ await test('bad inputs fail before printing any matches', (t) => {
+   assert.match(invalid.stderr, /broken\.json: guide\/bad.label/);
+   assert.equal(invalid.stdout, '');
+ });
++
++await test('normalized queries and filtered missing reports preserve exact message text', (t) => {
++  const run = fixture(t);
++  const exact = run('--source', 'source.json', 'ＦＲＡＭＩＮＧ　ＧＵＩＤＥ');
++  assert.equal(exact.status, 0, exact.stderr);
++  assert.deepEqual(JSON.parse(exact.stdout), {
++    key: 'guide/grid.label',
++    english: 'FRAMING GUIDE',
++    translation: '构图\n线',
++  });
++  const missing = run('--source', 'source.json', '--missing', 'ＥＸＩＴ');
++  assert.equal(missing.status, 0, missing.stderr);
++  assert.deepEqual(JSON.parse(missing.stdout), {
++    key: 'guide/exit.label',
++    english: 'EXIT',
++    translation: null,
++  });
++  const none = run('--source', 'source.json', '--missing', 'FRAMING GUIDE');
++  assert.equal(none.status, 1, none.stderr);
++  assert.equal(none.stdout, '');
++  assert.equal(none.stderr, '');
++});
