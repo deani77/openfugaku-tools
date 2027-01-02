@@ -1,0 +1,112 @@
+diff --git a/crates/emulator-xp5-board/src/board/general_dma/tests.rs b/crates/emulator-xp5-board/src/board/general_dma/tests.rs
+index 7d925e7b..4f3655b2 100644
+--- a/crates/emulator-xp5-board/src/board/general_dma/tests.rs
++++ b/crates/emulator-xp5-board/src/board/general_dma/tests.rs
+@@ -302,6 +302,76 @@ fn panel_pacing_follows_its_pad_without_other_bus_traffic() {
+     assert_eq!(host.irqs, [edge, edge].concat());
+ }
+ 
++#[test]
++fn xm5_capture_banks_do_not_inherit_top_lcd_pacing() {
++    const FUNCTIONS: u64 = GPIO + 11 * 0x40 + 0xc;
++    const MASK: u64 = 3 << (16 + 6);
++    let resolved = ResolvedConfiguration::bundled("xm5-130").unwrap();
++    let mut windows =
++        crate::boot::device_windows(&resolved, &crate::boot::catalog_dram(&resolved)).unwrap();
++    windows.retain(|w| {
++        matches!(
++            w.kind.as_str(),
++            "gpio" | "general-dma" | "dma-address-high" | "dma-request-routing" | "input-capture"
++        )
++    });
++    let captures: Vec<_> = windows
++        .iter()
++        .filter(|w| w.kind == "input-capture")
++        .collect();
++    assert_eq!(captures.len(), 2);
++    assert!(captures.iter().all(|w| !w.options.contains_key("panel")));
++
++    let pins = Pins::shared();
++    let mut graph = DeviceGraph::new();
++    let gpio = graph
++        .register(
++            GPIO,
++            0x1000,
++            Box::new(Gpio::new(GPIO, pins.clone(), false, vec![]).unwrap()),
++        )
++        .unwrap();
++    register_all(
++        &mut graph,
++        &windows,
++        Some(4),
++        pins,
++        Default::default(),
++        None,
++    )
++    .unwrap();
++
++    let mut host = RecordingHost::default();
++    for w in &captures {
++        let id = graph.at(w.base).unwrap();
++        let node = &mut graph.nodes[id];
++        assert!(!node.native_dependencies.contains(&gpio));
++        assert!(node.device.next_deadline(0).is_none());
++        assert!(node.device.diagnostic_state().get("panel").is_none());
++        assert!(node.device.diagnostic_state().get("panel_events").is_none());
++        let saved = node.device.checkpoint().unwrap();
++        assert_eq!(saved.children().len(), 1);
++        node.device.restore_checkpoint(&saved).unwrap();
++        assert_eq!(node.device.checkpoint().unwrap(), saved);
++    }
++    let mut cx = Cx::new(&mut host, 0, 0, gpio);
++    graph.nodes[gpio]
++        .device
++        .write(&mut cx, FUNCTIONS, 4, MASK | 3 << 6);
++    assert_eq!(cx.refusal(), None);
++    assert!(!cx.is_unmodeled());
++    host.now = 33_333_334;
++    for w in &captures {
++        let id = graph.at(w.base).unwrap();
++        let node = &mut graph.nodes[id];
++        assert!(node.device.next_deadline(host.now).is_none());
++        let mut cx = Cx::new(&mut host, 0, 0, id);
++        node.device.advance(&mut cx);
++        assert_eq!(cx.refusal(), None);
++    }
++    assert!(host.irqs.is_empty());
++}
++
+ #[test]
+ fn a53_software_dma_completion_is_per_channel_and_acknowledged() {
+     let mut f = Fixture::with_dma(json!({"companion_irq_base":83,"a53_irq_base":237}));
+diff --git a/crates/emulator-xp5-io/src/input_capture.rs b/crates/emulator-xp5-io/src/input_capture.rs
+index 4d54393c..1e1a514c 100644
+--- a/crates/emulator-xp5-io/src/input_capture.rs
++++ b/crates/emulator-xp5-io/src/input_capture.rs
+@@ -1505,6 +1505,26 @@ mod tests {
+         assert_eq!(capture.checkpoint().unwrap(), before);
+     }
+ 
++    #[test]
++    fn legacy_panel_checkpoint_shape_is_refused_without_mutation() {
++        // Before the panel events were added, the outer checkpoint encoded
++        // panel options as a map, not an (options, events) pair.
++        let mut capture = InputCapture::new(BASE, 5)
++            .unwrap()
++            .with_panel(panel_options(), Pins::shared())
++            .unwrap();
++        let before = capture.checkpoint().unwrap();
++        let mut options = serde_json::to_value(panel_options()).unwrap();
++        options.as_object_mut().unwrap().remove("address_bits");
++        let legacy = Checkpoint::encode(capture.name(), &serde_json::json!({"panel": options}))
++            .unwrap()
++            .with_children(before.children().to_vec());
++        // Only the outer encoding is made legacy-shaped here: this is not
++        // a full historical GFX100 II session archive.
++        assert!(capture.restore_checkpoint(&legacy).is_err());
++        assert_eq!(capture.checkpoint().unwrap(), before);
++    }
++
+     #[test]
+     fn panel_checkpoint_round_trips_and_requires_the_same_wiring() {
+         let mut host = RecordingHost::default();
